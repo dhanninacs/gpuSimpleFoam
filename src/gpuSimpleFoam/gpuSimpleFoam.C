@@ -1,0 +1,958 @@
+/*---------------------------------------------------------------------------*\
+  =========                 |
+  \\      /  F ield         | gpuSimpleFoam
+   \\    /   O peration     | Steady incompressible SIMPLE, every outer
+    \\  /    A nd           | iteration on one NVIDIA GPU
+     \\/     M anipulation  |
+-------------------------------------------------------------------------------
+Copyright
+    Copyright (C) 2026 dhanninacs
+
+License
+    This file is part of gpuSimpleFoam, a solver application for OpenFOAM.
+
+    gpuSimpleFoam is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by the
+    Free Software Foundation, either version 3 of the License, or (at your
+    option) any later version.
+
+    gpuSimpleFoam is distributed in the hope that it will be useful, but
+    WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY
+    or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License
+    for more details.
+
+    You should have received a copy of the GNU General Public License along
+    with gpuSimpleFoam.  If not, see <http://www.gnu.org/licenses/>.
+
+Application
+    gpuSimpleFoam
+
+Description
+    Steady `foamRun -solver incompressibleFluid` (SIMPLE, laminar or RAS
+    kEpsilon) with the whole outer iteration on one NVIDIA GPU: momentum
+    assembly, relaxation and solve, H/A, the Rhie-Chow flux, the pressure
+    equation (NVIDIA AmgX), the flux and velocity corrections, the k and
+    epsilon equations with their wall functions, and the residuals.  The
+    host reads the case, builds OpenFOAM's own momentum transport model for
+    the initial nut, wall distances and wall-function constants, checks that
+    every scheme, boundary condition and model is one the GPU path
+    implements (anything else stops the run by name), and writes the
+    fields.  README.md has the scope and the measurements.
+
+\*---------------------------------------------------------------------------*/
+
+#include "argList.H"
+#include "Time.H"
+#include "fvMesh.H"
+#include "volFields.H"
+#include "surfaceFields.H"
+#include "fvc.H"
+#include "fvm.H"
+#include "IOdictionary.H"
+#include "OStringStream.H"
+#include "Switch.H"
+#include "mixedFvPatchFields.H"
+#include "coordinateSystem.H"
+#include "viscosityModel.H"
+#include "incompressibleMomentumTransportModel.H"
+#include "nutWallFunctionFvPatchScalarField.H"
+#include <cstring>
+
+#include "gpuSimple.h"
+
+#include <chrono>
+#include <vector>
+
+using namespace Foam;
+
+namespace
+{
+
+//- An entry's tokens joined by single spaces
+string entryText(const dictionary& d, const word& key)
+{
+    const word k = d.found(key) ? key : word("default");
+    if (!d.found(k))
+    {
+        return string("");
+    }
+    ITstream& is = d.lookup(k);
+    OStringStream os;
+    forAll(is, i)
+    {
+        if (i) os << ' ';
+        os << is[i];
+    }
+    return os.str();
+}
+
+void refuse(const string& what)
+{
+    FatalErrorInFunction
+        << "gpuSimpleFoam does not support " << what.c_str() << nl
+        << "It covers steady laminar incompressible flow with Gauss linear"
+        << " (or, for U, cellLimited Gauss linear) gradients, (bounded) Gauss"
+        << " upwind/linear/linearUpwind convection, Gauss linear"
+        << " corrected/uncorrected Laplacians, fixedValue, noSlip,"
+        << " zeroGradient, inletOutlet (U) and symmetry conditions on patch,"
+        << " wall and symmetry patches, a DarcyForchheimer porosityForce, and"
+        << " RAS kEpsilon with bounded Gauss limitedLinear k/epsilon convection,"
+        << " kqRWallFunction, epsilonWallFunction and nutkWallFunction."
+        << " Use foamRun -solver incompressibleFluid for this case."
+        << exit(FatalError);
+}
+
+//- Boundary code of k, epsilon or nut
+int turbCode(const word& type, const word& field)
+{
+    if (type == "fixedValue")
+    {
+        return GS_FIXED_VALUE;
+    }
+    if (type == "zeroGradient" || type == "symmetry" || type == "symmetryPlane")
+    {
+        return GS_ZERO_GRADIENT;
+    }
+    if (type == "inletOutlet" && field != "nut")
+    {
+        return GS_INLET_OUTLET;
+    }
+    if (field == "nut" && type == "calculated")
+    {
+        return GS_FIXED_VALUE;
+    }
+    if
+    (
+        (field == "k" && type == "kqRWallFunction")
+     || (field == "epsilon" && type == "epsilonWallFunction")
+     || (field == "nut" && type == "nutkWallFunction")
+    )
+    {
+        return GS_WALL_FUNCTION;
+    }
+    refuse(string("the boundary condition ") + type + " on " + field);
+    return -1;
+}
+
+int bcCode(const word& type, const char* field, const bool vector)
+{
+    if (type == "fixedValue" || type == "noSlip")
+    {
+        return GS_FIXED_VALUE;
+    }
+    if (type == "zeroGradient")
+    {
+        return GS_ZERO_GRADIENT;
+    }
+    if (type == "symmetry" || type == "symmetryPlane")
+    {
+        // a scalar's symmetry condition is zero gradient
+        return vector ? GS_SYMMETRY : GS_ZERO_GRADIENT;
+    }
+    if (vector && type == "inletOutlet")
+    {
+        return GS_INLET_OUTLET;
+    }
+    refuse(string("the boundary condition ") + type + " on " + field);
+    return -1;
+}
+
+} // anonymous namespace
+
+
+int main(int argc, char *argv[])
+{
+    #include "setRootCase.H"
+    #include "createTime.H"
+    #include "createMesh.H"
+
+    Info<< "Reading field p\n" << endl;
+    volScalarField p
+    (
+        IOobject("p", runTime.name(), mesh, IOobject::MUST_READ, IOobject::AUTO_WRITE),
+        mesh
+    );
+
+    Info<< "Reading field U\n" << endl;
+    volVectorField U
+    (
+        IOobject("U", runTime.name(), mesh, IOobject::MUST_READ, IOobject::AUTO_WRITE),
+        mesh
+    );
+
+    #include "createPhi.H"
+
+    // ------------------------------------------------------------- checks
+    const IOdictionary schemes
+    (
+        IOobject("fvSchemes", runTime.system(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+    );
+
+    {
+        const dictionary& d = schemes.subDict("ddtSchemes");
+        const string s = entryText(d, "ddt(U)");
+        if (s != "steadyState")
+        {
+            refuse("ddt scheme '" + s + "' (steady only)");
+        }
+    }
+    double gradULimit = 0;
+    {
+        const dictionary& d = schemes.subDict("gradSchemes");
+        const string sp = entryText(d, "grad(p)");
+        if (sp != "Gauss linear")
+        {
+            refuse("gradient scheme '" + sp + "' for grad(p)");
+        }
+        const string su = entryText(d, "grad(U)");
+        if (su != "Gauss linear")
+        {
+            IStringStream is(su);
+            const word lim(is);
+            const word gauss(is);
+            const word lin(is);
+            scalar k = -1;
+            if (is.good() || !is.eof()) is >> k;
+            if
+            (
+                lim != "cellLimited" || gauss != "Gauss" || lin != "linear"
+             || k <= 0 || k > 1
+            )
+            {
+                refuse("gradient scheme '" + su + "' for grad(U)");
+            }
+            gradULimit = k;
+        }
+    }
+
+    if (Pstream::parRun())
+    {
+        refuse("a parallel run (one GPU, one process)");
+    }
+
+    gsControls ctl;
+    std::memset(&ctl, 0, sizeof(ctl));
+    ctl.gradULimit = gradULimit;
+    {
+        const IOdictionary mt0
+        (
+            IOobject("momentumTransport", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+        );
+        ctl.turbulence = word(mt0.lookup("simulationType")) == "RAS" ? 1 : 0;
+    }
+    {
+        const dictionary& d = schemes.subDict("divSchemes");
+        string s = entryText(d, "div(phi,U)");
+        ctl.bounded = 0;
+        if (s.size() > 8 && s.substr(0, 8) == "bounded ")
+        {
+            ctl.bounded = 1;
+            s = s.substr(8);
+        }
+        if (s == "Gauss upwind") ctl.convection = GS_UPWIND;
+        else if (s == "Gauss linear") ctl.convection = GS_LINEAR;
+        else if (s.size() > 19 && s.substr(0, 19) == "Gauss linearUpwind ")
+        {
+            // the named gradient must be grad(U)'s scheme
+            const word g(s.substr(19));
+            const dictionary& gd = schemes.subDict("gradSchemes");
+            if (g != "grad(U)" && entryText(gd, g) != entryText(gd, "grad(U)"))
+            {
+                refuse("linearUpwind with gradient '" + g + "' (it must be grad(U)'s scheme)");
+            }
+            ctl.convection = GS_LINEAR_UPWIND;
+        }
+        else refuse("convection scheme '" + s + "' for div(phi,U)");
+
+        if (ctl.turbulence)
+        {
+            const dictionary& gd = schemes.subDict("gradSchemes");
+            double llK = -1;
+            for (const word& f : {word("k"), word("epsilon")})
+            {
+                const string sc = entryText(d, "div(phi," + f + ")");
+                IStringStream is(sc);
+                const word b(is), g(is), l(is);
+                scalar kk = -1;
+                is >> kk;
+                if (b != "bounded" || g != "Gauss" || l != "limitedLinear" || kk <= 0 || (llK > 0 && kk != llK))
+                {
+                    refuse("convection scheme '" + sc + "' for div(phi," + f + ") (bounded Gauss limitedLinear, one coefficient)");
+                }
+                llK = kk;
+
+                const string gs = entryText(gd, "grad(" + f + ")");
+                double lim = 0;
+                if (gs != "Gauss linear")
+                {
+                    IStringStream gis(gs);
+                    const word a(gis), b2(gis), c(gis);
+                    scalar kl = -1;
+                    gis >> kl;
+                    if (a != "cellLimited" || b2 != "Gauss" || c != "linear" || kl <= 0 || kl > 1)
+                    {
+                        refuse("gradient scheme '" + gs + "' for grad(" + f + ")");
+                    }
+                    lim = kl;
+                }
+                if (f == "k") ctl.gradKLimit = lim; else ctl.gradEpsLimit = lim;
+            }
+            ctl.limitedLinearK = llK;
+            const dictionary& ld = schemes.subDict("laplacianSchemes");
+            const string lu = entryText(ld, "laplacian(nuEff,U)");
+            if
+            (
+                entryText(ld, "laplacian(DkEff,k)") != lu
+             || entryText(ld, "laplacian(DepsilonEff,epsilon)") != lu
+            )
+            {
+                refuse("Laplacian schemes for k or epsilon that differ from U's");
+            }
+        }
+
+        const string t = entryText(d, "div((nuEff*dev2(T(grad(U)))))");
+        if (t != "Gauss linear")
+        {
+            refuse("scheme '" + t + "' for div((nuEff*dev2(T(grad(U)))))");
+        }
+    }
+    {
+        const dictionary& d = schemes.subDict("laplacianSchemes");
+        const string a = entryText(d, "laplacian(nuEff,U)");
+        const string b = entryText(d, "laplacian((1|A(U)),p)");
+        if (a != b)
+        {
+            refuse("different Laplacian schemes for U and p");
+        }
+        if (a == "Gauss linear corrected") ctl.laplacianCorrected = 1;
+        else if (a == "Gauss linear uncorrected") ctl.laplacianCorrected = 0;
+        else refuse("Laplacian scheme '" + a + "'");
+
+        const string i = entryText(schemes.subDict("interpolationSchemes"), "default");
+        if (i != "linear")
+        {
+            refuse("interpolation scheme '" + i + "'");
+        }
+    }
+
+    {
+        const IOdictionary mt
+        (
+            IOobject("momentumTransport", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+        );
+        const word type(mt.lookup("simulationType"));
+        if (type == "RAS")
+        {
+            const dictionary& ras = mt.subDict("RAS");
+            const word model(ras.lookup("model"));
+            if (model != "kEpsilon")
+            {
+                refuse("the RAS model " + model + " (kEpsilon only)");
+            }
+            if (!ras.lookupOrDefault<Switch>("turbulence", true))
+            {
+                refuse("RAS turbulence off");
+            }
+            const dictionary& kc = ras.optionalSubDict("kEpsilonCoeffs");
+            ctl.turbulence = 1;
+            ctl.Cmu = kc.lookupOrDefault<scalar>("Cmu", 0.09);
+            ctl.C1 = kc.lookupOrDefault<scalar>("C1", 1.44);
+            ctl.C2 = kc.lookupOrDefault<scalar>("C2", 1.92);
+            ctl.C3 = kc.lookupOrDefault<scalar>("C3", 0);
+            ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
+            ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.3);
+            ctl.kMin = ras.lookupOrDefault<scalar>("kMin", small);
+            ctl.nutMaxCoeff = ras.lookupOrDefault<scalar>("nutMaxCoeff", 1e5);
+        }
+        else if (type != "laminar")
+        {
+            refuse("simulationType " + type + " (laminar or RAS kEpsilon)");
+        }
+        if (mt.found("laminar"))
+        {
+            const word model
+            (
+                mt.subDict("laminar").lookupOrDefault<word>("model", "Stokes")
+            );
+            if (model != "Stokes")
+            {
+                refuse("the laminar model " + model);
+            }
+        }
+
+        const IOdictionary pp
+        (
+            IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
+        );
+        const word vm(pp.lookupOrDefault<word>("viscosityModel", "constant"));
+        if (vm != "constant")
+        {
+            refuse("viscosityModel " + vm);
+        }
+        ctl.nu = dimensionedScalar("nu", dimensionSet(0, 2, -1, 0, 0), pp).value();
+    }
+
+    if
+    (
+        isFile(runTime.system()/"fvConstraints")
+     || isFile(runTime.constant()/"fvConstraints")
+    )
+    {
+        refuse("fvConstraints (none yet)");
+    }
+    std::vector<int> porCell;
+    {
+        const bool inSystem = isFile(runTime.system()/"fvModels");
+        if (inSystem || isFile(runTime.constant()/"fvModels"))
+        {
+            const IOdictionary fm
+            (
+                IOobject
+                (
+                    "fvModels", inSystem ? runTime.system() : runTime.constant(),
+                    mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false
+                )
+            );
+            label n = 0;
+            forAllConstIter(dictionary, fm, iter)
+            {
+                if (!iter().isDict()) continue;
+                const dictionary& md = iter().dict();
+                const word type(md.lookup("type"));
+                if (type != "porosityForce" || n++)
+                {
+                    refuse("the fvModel " + iter().keyword() + " (" + type + "; one porosityForce only)");
+                }
+                const dictionary& pd =
+                    md.found("porosityForce") ? md.subDict("porosityForce") : md;
+                const word ptype(pd.lookup("type"));
+                if (ptype != "DarcyForchheimer")
+                {
+                    refuse("the porosity model " + ptype);
+                }
+                const dictionary& cd = pd.optionalSubDict(ptype + "Coeffs");
+                const vector dXYZ =
+                    dimensionedVector("d", dimless/sqr(dimLength), cd).value();
+                const vector fXYZ =
+                    dimensionedVector("f", dimless/dimLength, cd).value();
+                if (cmptMin(dXYZ) < 0 || cmptMin(fXYZ) < 0)
+                {
+                    refuse("negative porosity coefficients");
+                }
+                autoPtr<coordinateSystem> cs(coordinateSystem::New(mesh, cd));
+                if (!cs->R().uniform())
+                {
+                    refuse("a non-uniform porosity coordinate system");
+                }
+                tensor D(Zero), F(Zero);
+                D.xx() = dXYZ.x(); D.yy() = dXYZ.y(); D.zz() = dXYZ.z();
+                F.xx() = 0.5*fXYZ.x(); F.yy() = 0.5*fXYZ.y(); F.zz() = 0.5*fXYZ.z();
+                D = cs->R().transform(Zero, D);
+                F = cs->R().transform(Zero, F);
+                for (direction k = 0; k < 9; k++)
+                {
+                    ctl.porD[k] = D[k];
+                    ctl.porF[k] = F[k];
+                }
+                const word zone(pd.lookup("cellZone"));
+                const label zi = mesh.cellZones().findIndex(zone);
+                if (zi < 0)
+                {
+                    refuse("the porous cellZone " + zone + " (not found)");
+                }
+                porCell.assign(mesh.nCells(), 0);
+                for (const label c : mesh.cellZones()[zi])
+                {
+                    porCell[c] = 1;
+                }
+                ctl.porosity = 1;
+                Info<< "porosityForce " << iter().keyword() << ": zone " << zone
+                    << " (" << mesh.cellZones()[zi].size() << " cells), D " << D
+                    << ", F " << F << endl;
+            }
+        }
+    }
+
+    // ------------------------------------------------- solution controls
+    const dictionary& simple = mesh.solution().subDict("SIMPLE");
+    if (simple.lookupOrDefault<Switch>("consistent", false))
+    {
+        refuse("SIMPLE consistent yes (SIMPLEC)");
+    }
+    ctl.nNonOrthCorr = simple.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
+    ctl.alphaU =
+        mesh.solution().relaxEquation("U")
+      ? mesh.solution().equationRelaxationFactor("U") : 0;
+    ctl.alphaP =
+        mesh.solution().relaxField("p")
+      ? mesh.solution().fieldRelaxationFactor("p") : 0;
+    ctl.pRefCell = -1;
+    ctl.pRefValue = 0;
+    if (p.needReference())
+    {
+        ctl.pRefCell = simple.lookupOrDefault<label>("pRefCell", 0);
+        ctl.pRefValue = simple.lookupOrDefault<scalar>("pRefValue", 0);
+    }
+
+    scalar resU = -1, resP = -1, resK = -1, resEps = -1;
+    if (simple.found("residualControl"))
+    {
+        const dictionary& rc = simple.subDict("residualControl");
+        resU = rc.lookupOrDefault<scalar>("U", -1);
+        resP = rc.lookupOrDefault<scalar>("p", -1);
+        resK = rc.lookupOrDefault<scalar>("k", -1);
+        resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
+    }
+
+    {
+        const dictionary& sU = mesh.solution().solverDict("U");
+        ctl.UTolerance = sU.lookupOrDefault<scalar>("tolerance", 1e-6);
+        ctl.URelTol = sU.lookupOrDefault<scalar>("relTol", 0);
+        ctl.UMaxIter = sU.lookupOrDefault<label>("maxIter", 1000);
+        const dictionary& sp = mesh.solution().solverDict("p");
+        ctl.pTolerance = sp.lookupOrDefault<scalar>("tolerance", 1e-6);
+        ctl.pRelTol = sp.lookupOrDefault<scalar>("relTol", 0);
+        ctl.pMaxIter = sp.lookupOrDefault<label>("maxIter", 1000);
+        ctl.pSetupInterval = sp.lookupOrDefault<label>("amgxSetupInterval", 20);
+        ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
+        if (ctl.turbulence)
+        {
+            const dictionary& sk = mesh.solution().solverDict("k");
+            ctl.kTolerance = sk.lookupOrDefault<scalar>("tolerance", 1e-6);
+            ctl.kRelTol = sk.lookupOrDefault<scalar>("relTol", 0);
+            ctl.kMaxIter = sk.lookupOrDefault<label>("maxIter", 1000);
+            const dictionary& se = mesh.solution().solverDict("epsilon");
+            ctl.epsTolerance = se.lookupOrDefault<scalar>("tolerance", 1e-6);
+            ctl.epsRelTol = se.lookupOrDefault<scalar>("relTol", 0);
+            ctl.epsMaxIter = se.lookupOrDefault<label>("maxIter", 1000);
+            ctl.alphaK =
+                mesh.solution().relaxEquation("k")
+              ? mesh.solution().equationRelaxationFactor("k") : 0;
+            ctl.alphaEps =
+                mesh.solution().relaxEquation("epsilon")
+              ? mesh.solution().equationRelaxationFactor("epsilon") : 0;
+        }
+    }
+    string pConfig;
+    {
+        const dictionary& sp = mesh.solution().solverDict("p");
+        if (sp.found("amgxConfig"))
+        {
+            pConfig = sp.lookup<string>("amgxConfig");
+            ctl.pAmgxConfig = pConfig.c_str();
+        }
+    }
+
+    // ------------------------------------------------------------ the mesh
+    const label nC = mesh.nCells();
+    const label nF = mesh.nInternalFaces();
+    const label nB = mesh.nFaces() - nF;
+
+    std::vector<int> owner(nF), neighbour(nF);
+    std::vector<double> Sf(3*nF), corr(3*nF), dO(3*nF), dN(3*nF);
+    const vectorField& C = mesh.C();
+    const vectorField& Cf = mesh.Cf();
+    const surfaceVectorField& corrVec = mesh.nonOrthCorrectionVectors();
+    for (label f = 0; f < nF; f++)
+    {
+        owner[f] = mesh.owner()[f];
+        neighbour[f] = mesh.neighbour()[f];
+        for (direction j = 0; j < 3; j++)
+        {
+            Sf[3*f+j] = mesh.Sf()[f][j];
+            corr[3*f+j] = corrVec[f][j];
+            dO[3*f+j] = Cf[f][j] - C[owner[f]][j];
+            dN[3*f+j] = Cf[f][j] - C[neighbour[f]][j];
+        }
+    }
+
+    // kEpsilon: OpenFOAM's own model gives the initial k, epsilon and nut
+    // (validate()), the wall distances and the wall-function constants
+    autoPtr<viscosityModel> viscosity;
+    autoPtr<incompressible::momentumTransportModel> turbulence;
+    std::vector<int> bKType, bEpsType, bNutType, wallCell;
+    std::vector<double> bKRef, bEpsRef, bY;
+    if (ctl.turbulence)
+    {
+        viscosity = viscosityModel::New(mesh);
+        turbulence = incompressible::momentumTransportModel::New(U, phi, viscosity());
+        turbulence->validate();
+        bKType.resize(nB); bEpsType.resize(nB); bNutType.resize(nB);
+        bKRef.assign(nB, 0); bEpsRef.assign(nB, 0); bY.assign(nB, 0);
+        wallCell.assign(nC, 0);
+    }
+
+    std::vector<int> bCell(nB), bUType(nB), bPType(nB);
+    std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
+    std::vector<double> bURef(3*nB), bD(3*nB);
+    forAll(mesh.boundary(), patchi)
+    {
+        const fvPatch& fvp = mesh.boundary()[patchi];
+        if
+        (
+            fvp.coupled()
+         || !(
+                fvp.type() == "patch" || fvp.type() == "wall"
+             || fvp.type() == "symmetry" || fvp.type() == "symmetryPlane"
+             )
+        )
+        {
+            refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
+        }
+        const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true);
+        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false);
+        vectorField URef(U.boundaryField()[patchi]);
+        if (uType == GS_INLET_OUTLET)
+        {
+            URef = refCast<const mixedFvPatchVectorField>
+            (
+                U.boundaryField()[patchi]
+            ).refValue();
+        }
+        const vectorField pCf(fvp.Cf());
+        if (ctl.turbulence)
+        {
+            const volScalarField& k = mesh.lookupObject<volScalarField>("k");
+            const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
+            const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
+            const int kt = turbCode(k.boundaryField()[patchi].type(), "k");
+            const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon");
+            const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut");
+            if
+            (
+                (kt == GS_WALL_FUNCTION) != (et == GS_WALL_FUNCTION)
+             || (et == GS_WALL_FUNCTION) != (nt == GS_WALL_FUNCTION)
+            )
+            {
+                refuse("patch " + fvp.name() + " without kqRWallFunction, epsilonWallFunction and nutkWallFunction together");
+            }
+            scalarField kRef(k.boundaryField()[patchi]);
+            scalarField eRef(eps.boundaryField()[patchi]);
+            if (kt == GS_INLET_OUTLET)
+            {
+                kRef = refCast<const mixedFvPatchScalarField>(k.boundaryField()[patchi]).refValue();
+            }
+            if (et == GS_INLET_OUTLET)
+            {
+                eRef = refCast<const mixedFvPatchScalarField>(eps.boundaryField()[patchi]).refValue();
+            }
+            if (nt == GS_WALL_FUNCTION)
+            {
+                const nutWallFunctionFvPatchScalarField& nw =
+                    refCast<const nutWallFunctionFvPatchScalarField>(nut.boundaryField()[patchi]);
+                if (ctl.wfKappa > 0 && (nw.Cmu() != ctl.wfCmu || nw.kappa() != ctl.wfKappa || nw.E() != ctl.wfE))
+                {
+                    refuse("different nutkWallFunction constants on different patches");
+                }
+                ctl.wfCmu = nw.Cmu();
+                ctl.wfKappa = nw.kappa();
+                ctl.wfE = nw.E();
+                ctl.wfYPlusLam = nw.yPlusLam();
+            }
+            const scalarField* yp =
+                nt == GS_WALL_FUNCTION ? &turbulence->yb()[patchi] : nullptr;
+            const label b0 = fvp.start() - nF;
+            forAll(fvp, i)
+            {
+                const label b = b0 + i;
+                bKType[b] = kt; bEpsType[b] = et; bNutType[b] = nt;
+                bKRef[b] = kRef[i];
+                bEpsRef[b] = eRef[i];
+                if (yp)
+                {
+                    bY[b] = (*yp)[i];
+                    wallCell[fvp.faceCells()[i]] = 1;
+                }
+            }
+        }
+        const scalarField deltas(fvp.deltaCoeffs());
+        const label b0 = fvp.start() - nF;
+        forAll(fvp, i)
+        {
+            const label b = b0 + i;
+            bCell[b] = fvp.faceCells()[i];
+            bUType[b] = uType;
+            bPType[b] = pType;
+            bMagSf[b] = fvp.magSf()[i];
+            bDelta[b] = deltas[i];
+            pb[b] = p.boundaryField()[patchi][i];
+            for (direction j = 0; j < 3; j++)
+            {
+                bSf[3*b+j] = fvp.Sf()[i][j];
+                Ub[3*b+j] = U.boundaryField()[patchi][i][j];
+                bURef[3*b+j] = URef[i][j];
+                bD[3*b+j] = pCf[i][j] - C[bCell[b]][j];
+            }
+        }
+    }
+
+    gsMesh gm;
+    gm.nCells = nC;
+    gm.nInternalFaces = nF;
+    gm.nBoundaryFaces = nB;
+    gm.owner = owner.data();
+    gm.neighbour = neighbour.data();
+    gm.weights = mesh.weights().primitiveField().cdata();
+    gm.Sf = Sf.data();
+    gm.magSf = mesh.magSf().primitiveField().cdata();
+    gm.nonOrthDeltaCoeffs = mesh.nonOrthDeltaCoeffs().primitiveField().cdata();
+    gm.nonOrthCorrectionVectors = corr.data();
+    gm.dOwner = dO.data();
+    gm.dNeighbour = dN.data();
+    const scalarField& cellV = mesh.V();
+    gm.V = cellV.cdata();
+    gm.bCell = bCell.data();
+    gm.bSf = bSf.data();
+    gm.bMagSf = bMagSf.data();
+    gm.bDeltaCoeffs = bDelta.data();
+    gm.bUType = bUType.data();
+    gm.bPType = bPType.data();
+    gm.bD = bD.data();
+    gm.bURef = bURef.data();
+    gm.porCell = porCell.empty() ? nullptr : porCell.data();
+    gm.bKType = ctl.turbulence ? bKType.data() : nullptr;
+    gm.bEpsType = ctl.turbulence ? bEpsType.data() : nullptr;
+    gm.bNutType = ctl.turbulence ? bNutType.data() : nullptr;
+    gm.bKRef = ctl.turbulence ? bKRef.data() : nullptr;
+    gm.bEpsRef = ctl.turbulence ? bEpsRef.data() : nullptr;
+    gm.bY = ctl.turbulence ? bY.data() : nullptr;
+    gm.wallCell = ctl.turbulence ? wallCell.data() : nullptr;
+
+    Info<< "gpuSimpleFoam: " << nC << " cells, nu " << ctl.nu
+        << ", convection " << (ctl.bounded ? "bounded " : "")
+        << (ctl.convection == GS_UPWIND ? "upwind" : ctl.convection == GS_LINEAR ? "linear" : "linearUpwind")
+        << ", grad(U) " << (ctl.gradULimit > 0 ? "cellLimited " : "") << "Gauss linear"
+        << ", Laplacian " << (ctl.laplacianCorrected ? "corrected" : "uncorrected")
+        << ", relaxation U " << ctl.alphaU << " p " << ctl.alphaP
+        << ", pRefCell " << ctl.pRefCell
+        << (ctl.turbulence ? ", RAS kEpsilon with wall functions" : ", laminar")
+        << nl << endl;
+
+    gsSolver gs = gsCreate(&gm, &ctl);
+    if (!gs)
+    {
+        FatalErrorInFunction << "GPU set-up failed: " << gsLastError() << exit(FatalError);
+    }
+
+    // ------------------------------------------------------------- fields
+    std::vector<double> hU(3*nC), hp(nC), hphi(nF + nB);
+    std::vector<double> hk, heps, hnut;
+    auto pack = [&]()
+    {
+        forAll(U, c)
+        {
+            for (direction j = 0; j < 3; j++) hU[3*c+j] = U[c][j];
+            hp[c] = p[c];
+        }
+        for (label f = 0; f < nF; f++) hphi[f] = phi[f];
+        forAll(mesh.boundary(), patchi)
+        {
+            const label b0 = mesh.boundary()[patchi].start() - nF;
+            forAll(phi.boundaryField()[patchi], i)
+            {
+                hphi[nF + b0 + i] = phi.boundaryField()[patchi][i];
+            }
+        }
+    };
+    auto unpack = [&]()
+    {
+        if (gsGetFields(gs, hU.data(), hp.data(), hphi.data()))
+        {
+            FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        forAll(U, c)
+        {
+            U[c] = vector(hU[3*c], hU[3*c+1], hU[3*c+2]);
+            p[c] = hp[c];
+        }
+        for (label f = 0; f < nF; f++) phi[f] = hphi[f];
+        forAll(mesh.boundary(), patchi)
+        {
+            const label b0 = mesh.boundary()[patchi].start() - nF;
+            forAll(phi.boundaryFieldRef()[patchi], i)
+            {
+                phi.boundaryFieldRef()[patchi][i] = hphi[nF + b0 + i];
+            }
+        }
+        U.correctBoundaryConditions();
+        p.correctBoundaryConditions();
+        if (ctl.turbulence)
+        {
+            if (gsGetTurbulence(gs, hk.data(), heps.data(), hnut.data()))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            volScalarField& k = mesh.lookupObjectRef<volScalarField>("k");
+            volScalarField& eps = mesh.lookupObjectRef<volScalarField>("epsilon");
+            volScalarField& nut = mesh.lookupObjectRef<volScalarField>("nut");
+            forAll(k, c)
+            {
+                k[c] = hk[c];
+                eps[c] = heps[c];
+                nut[c] = hnut[c];
+            }
+            k.correctBoundaryConditions();
+            // nut on the boundary as the GPU has it (calculated patches are
+            // not recomputed by correctBoundaryConditions)
+            {
+                std::vector<double> nb(nB);
+                if (gsGetNutBoundary(gs, nb.data()))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+                forAll(nut.boundaryField(), patchi)
+                {
+                    fvPatchScalarField& pf = nut.boundaryFieldRef()[patchi];
+                    const label b0 = mesh.boundary()[patchi].start() - nF;
+                    scalarField v(pf.size());
+                    forAll(v, i) v[i] = nb[b0 + i];
+                    pf == v;
+                }
+            }
+            // epsilonWallFunction's update needs the model's G (it exists
+            // only inside kEpsilon::correct()); it sets the face to the cell
+            // value, so do that directly
+            forAll(eps.boundaryField(), patchi)
+            {
+                fvPatchScalarField& pf = eps.boundaryFieldRef()[patchi];
+                if (pf.type() == "epsilonWallFunction")
+                {
+                    pf == pf.patchInternalField();
+                }
+                else
+                {
+                    pf.evaluate();
+                }
+            }
+        }
+    };
+
+    pack();
+    if (gsSetFields(gs, hU.data(), hp.data(), hphi.data(), Ub.data(), pb.data()))
+    {
+        FatalErrorInFunction << gsLastError() << exit(FatalError);
+    }
+    if (ctl.turbulence)
+    {
+        const volScalarField& k = mesh.lookupObject<volScalarField>("k");
+        const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
+        const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
+        hk.assign(k.primitiveField().begin(), k.primitiveField().end());
+        heps.assign(eps.primitiveField().begin(), eps.primitiveField().end());
+        hnut.assign(nut.primitiveField().begin(), nut.primitiveField().end());
+        std::vector<double> kb(nB), eb(nB), nb(nB);
+        forAll(mesh.boundary(), patchi)
+        {
+            const label b0 = mesh.boundary()[patchi].start() - nF;
+            forAll(k.boundaryField()[patchi], i)
+            {
+                kb[b0 + i] = k.boundaryField()[patchi][i];
+                eb[b0 + i] = eps.boundaryField()[patchi][i];
+                nb[b0 + i] = nut.boundaryField()[patchi][i];
+            }
+        }
+        if
+        (
+            gsSetTurbulence
+            (
+                gs, hk.data(), heps.data(), hnut.data(), kb.data(), eb.data(), nb.data()
+            )
+        )
+        {
+            FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+    }
+
+    // --------------------------------------------------------------- loop
+    Info<< "\nStarting time loop\n" << endl;
+    const char* cmpt[3] = {"Ux", "Uy", "Uz"};
+    label iter = 0;
+    bool converged = false;
+    const auto tStart = std::chrono::steady_clock::now();
+
+    while (runTime.run())
+    {
+        runTime++;
+        iter++;
+        Info<< "Time = " << runTime.userTimeName() << nl << endl;
+
+        gsReport rep;
+        if (gsIterate(gs, &rep))
+        {
+            FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+
+        for (int k = 0; k < 3; k++)
+        {
+            Info<< "GPUJacobi:  Solving for " << cmpt[k]
+                << ", Initial residual = " << rep.UInitial[k]
+                << ", Final residual = " << rep.UFinal[k]
+                << ", No Iterations " << rep.UIters[k] << endl;
+        }
+        Info<< "AmgX:  Solving for p, Initial residual = " << rep.pInitial
+            << ", Final residual = " << rep.pFinal
+            << ", No Iterations " << rep.pIters << endl;
+        if (ctl.turbulence)
+        {
+            Info<< "GPUJacobi:  Solving for epsilon, Initial residual = " << rep.epsInitial
+                << ", Final residual = " << rep.epsFinal
+                << ", No Iterations " << rep.epsIters << endl;
+            Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
+                << ", Final residual = " << rep.kFinal
+                << ", No Iterations " << rep.kIters << endl;
+        }
+        Info<< "time step continuity errors : sum local = " << rep.contLocal
+            << ", global = " << rep.contGlobal << endl;
+        Info<< "gpuSimple timing: momentum " << rep.tMomentum
+            << " s, pressure " << rep.tPressure << " s (AmgX " << rep.tPSolve
+            << " s, setup " << rep.tPSetup << " s, full setups " << rep.pSetups << "), correct " << rep.tCorrect << " s"
+            << (ctl.turbulence ? ", turbulence " : "");
+        if (ctl.turbulence) Info<< rep.tTurbulence << " s";
+        Info<< endl;
+
+        const double uMax =
+            max(rep.UInitial[0], max(rep.UInitial[1], rep.UInitial[2]));
+        converged =
+            resU > 0 && resP > 0 && uMax < resU && rep.pInitial < resP;
+        if (ctl.turbulence)
+        {
+            converged = converged
+                && (resK <= 0 || rep.kInitial < resK)
+                && (resEps <= 0 || rep.epsInitial < resEps);
+        }
+
+        const double wall =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+        Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+            << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+            << "  LoopTime = " << wall << " s" << nl << endl;
+
+        if (converged)
+        {
+            Info<< "SIMPLE solution converged in " << iter << " iterations"
+                << nl << endl;
+            unpack();
+            runTime.writeNow();
+            break;
+        }
+        if (runTime.writeTime())
+        {
+            unpack();
+            runTime.write();
+        }
+    }
+
+    if (!converged)
+    {
+        unpack();
+        runTime.writeNow();
+    }
+
+    gsDestroy(gs);
+
+    Info<< "End\n" << endl;
+    return 0;
+}
+
+
+// ************************************************************************* //

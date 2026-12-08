@@ -1,0 +1,206 @@
+/*---------------------------------------------------------------------------*\
+  gpuSimple - a steady incompressible SIMPLE solver whose whole outer
+  iteration runs on one NVIDIA GPU.
+
+  Copyright (C) 2026 dhanninacs
+  This file is part of gpuSimpleFoam and is distributed under the GNU
+  General Public License version 3; see the LICENSE file at the root of this
+  repository.
+
+  Plain C interface between the OpenFOAM front end (gpuSimpleFoam.C, built by
+  wmake) and the CUDA library (gpuSimple.cu, built by nvcc), so that the two
+  can be compiled by different toolchains, as AmgX itself is.
+
+  The discretisation mirrors OpenFOAM 14's
+  `foamRun -solver incompressibleFluid` for a steady case term by term (see
+  README.md): Gauss linear (or cellLimited) gradients with
+  OpenFOAM's boundary correction, bounded Gauss upwind / linear /
+  linearUpwind convection, the linear-viscous-stress correction
+  interpolate(nuEff) (Sf & interpolate(dev2(T(grad(U))))), Gauss linear
+  corrected (or uncorrected) Laplacians, fvMatrix::relax, H/A, Rhie-Chow by
+  flux(HbyA), the pressure equation with OpenFOAM's reference cell, the
+  explicit pressure relaxation, fixedValue / zeroGradient / inletOutlet /
+  symmetry conditions, a DarcyForchheimer porosityForce, and RAS kEpsilon
+  with bounded Gauss limitedLinear transport, the standard wall functions
+  (kqR, epsilon, nutk) and OpenFOAM's bounding.
+\*---------------------------------------------------------------------------*/
+
+#ifndef gpuSimple_H
+#define gpuSimple_H
+
+/* Windows: the CUDA library is an MSVC/nvcc DLL (gpuSimple.dll) that the
+   MinGW-built front end links through its import library */
+#if defined(_WIN32) && defined(GS_BUILD_DLL)
+#define GS_API __declspec(dllexport)
+#else
+#define GS_API
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Boundary condition codes, per boundary face */
+enum gsBc
+{
+    GS_FIXED_VALUE = 0,     /* value given (fixedValue, noSlip) */
+    GS_ZERO_GRADIENT = 1,   /* value = cell value */
+    GS_INLET_OUTLET = 2,    /* refValue where phi < 0, else zero gradient */
+    GS_SYMMETRY = 3,        /* vectors: tangential part of the cell value;
+                               scalars: zero gradient */
+    GS_WALL_FUNCTION = 4    /* k: kqRWallFunction, epsilon:
+                               epsilonWallFunction, nut: nutkWallFunction */
+};
+
+/* Convection scheme of div(phi,U) */
+enum gsConvection
+{
+    GS_UPWIND = 0,
+    GS_LINEAR = 1,
+    GS_LINEAR_UPWIND = 2
+};
+
+/* Mesh, as OpenFOAM sees it.  Vectors are interleaved xyz (3 per item). */
+typedef struct
+{
+    int nCells;
+    int nInternalFaces;
+    int nBoundaryFaces;
+
+    const int* owner;             /* nInternalFaces */
+    const int* neighbour;         /* nInternalFaces */
+    const double* weights;        /* linear interpolation weight (owner) */
+    const double* Sf;             /* 3*nInternalFaces */
+    const double* magSf;
+    const double* nonOrthDeltaCoeffs;
+    const double* nonOrthCorrectionVectors;  /* 3*nInternalFaces */
+    const double* dOwner;         /* Cf - C[owner], 3*nInternalFaces */
+    const double* dNeighbour;     /* Cf - C[neighbour], 3*nInternalFaces */
+    const double* V;              /* nCells */
+
+    const int* bCell;             /* nBoundaryFaces: the face's cell */
+    const double* bSf;            /* 3*nBoundaryFaces */
+    const double* bMagSf;
+    const double* bDeltaCoeffs;   /* fvPatch::deltaCoeffs() */
+    const int* bUType;            /* gsBc */
+    const int* bPType;            /* gsBc */
+    const double* bD;             /* Cf - C[bCell], 3*nBoundaryFaces */
+    const double* bURef;          /* U fixed/inlet value, 3*nBoundaryFaces */
+
+    const int* porCell;           /* nCells: 1 in the porous zone; NULL: none */
+
+    /* kEpsilon (gsControls.turbulence), else NULL */
+    const int* bKType;            /* gsBc per boundary face, for k */
+    const int* bEpsType;          /* for epsilon */
+    const int* bNutType;          /* GS_FIXED_VALUE: calculated (Cmu k^2/eps),
+                                     GS_ZERO_GRADIENT: the cell value,
+                                     GS_WALL_FUNCTION: nutkWallFunction */
+    const double* bKRef;          /* k fixed/inlet value per boundary face */
+    const double* bEpsRef;        /* epsilon fixed/inlet value */
+    const double* bY;             /* near-wall distance (wall-function faces) */
+    const int* wallCell;          /* nCells: 1 where epsilon is set by the
+                                     wall function */
+} gsMesh;
+
+typedef struct
+{
+    double nu;
+    double gradULimit;            /* cellLimited coefficient of grad(U); 0: none */
+    int porosity;                 /* DarcyForchheimer on porCell */
+    double porD[9], porF[9];      /* global-frame D and F (F = f/2), row-major */
+    int convection;               /* gsConvection */
+    int bounded;                  /* bounded Gauss ... */
+    int laplacianCorrected;       /* corrected (1) or uncorrected (0) */
+    int nNonOrthCorr;
+
+    double alphaU;                /* equation relaxation of U (<= 0: none) */
+    double alphaP;                /* field relaxation of p (<= 0: none) */
+
+    int pRefCell;                 /* -1: p has a fixed-value patch */
+    double pRefValue;
+
+    /* U: smooth (Jacobi) sweeps to OpenFOAM's normalised criterion */
+    double UTolerance, URelTol;
+    int UMaxIter;
+
+    /* p: AmgX, then OpenFOAM's normalised criterion re-checked */
+    double pTolerance, pRelTol;
+    int pMaxIter;
+    int pSetupInterval;           /* full AMG setup every n solves */
+    int pResetup;                 /* between full setups: resetup (1) or keep the lagged hierarchy (0) */
+    const char* pAmgxConfig;      /* NULL: the built-in configuration */
+    int verbose;
+
+    /* kEpsilon */
+    int turbulence;               /* 0 laminar, 1 kEpsilon */
+    double Cmu, C1, C2, C3, sigmak, sigmaEps;
+    double kMin, nutMaxCoeff;
+    double wfCmu, wfKappa, wfE, wfYPlusLam;   /* nutkWallFunction */
+    double gradKLimit, gradEpsLimit;          /* cellLimited k; 0: none */
+    double limitedLinearK;                    /* div(phi,k|epsilon) */
+    double alphaK, alphaEps;
+    double kTolerance, kRelTol, epsTolerance, epsRelTol;
+    int kMaxIter, epsMaxIter;
+} gsControls;
+
+typedef struct
+{
+    double UInitial[3], UFinal[3];
+    int UIters[3];
+    double pInitial, pFinal;
+    int pIters;
+    int pSetups;                  /* full AMG setups this iteration */
+    double contLocal, contGlobal; /* continuity errors (OpenFOAM's) */
+    /* wall times of this iteration's parts, seconds */
+    double tMomentum, tPressure, tPSolve, tCorrect;
+    double tPSetup;               /* AMG setup/resetup, part of tPSolve */
+    double kInitial, kFinal, epsInitial, epsFinal;
+    int kIters, epsIters;
+    double tTurbulence;
+} gsReport;
+
+typedef struct gsSolverImpl* gsSolver;
+
+/* Upload the mesh and the boundary values; returns NULL on failure (the
+   reason is in gsLastError()). */
+GS_API gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl);
+
+/* Fields: U 3*nCells, p nCells, phi nInternalFaces + nBoundaryFaces,
+   UBoundary 3*nBoundaryFaces, pBoundary nBoundaryFaces (fixed values; the
+   zero-gradient entries are recomputed). */
+GS_API int gsSetFields
+(
+    gsSolver s,
+    const double* U, const double* p, const double* phi,
+    const double* UBoundary, const double* pBoundary
+);
+
+/* One SIMPLE iteration */
+GS_API int gsIterate(gsSolver s, gsReport* report);
+
+GS_API int gsGetFields(gsSolver s, double* U, double* p, double* phi);
+
+/* kEpsilon fields: cells (nCells) and boundary faces (nBoundaryFaces) of
+   k, epsilon and nut, as validate() leaves them */
+GS_API int gsSetTurbulence
+(
+    gsSolver s,
+    const double* k, const double* eps, const double* nut,
+    const double* kB, const double* epsB, const double* nutB
+);
+
+GS_API int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut);
+
+/* nut on the boundary faces (nBoundaryFaces), as the solver computed it */
+GS_API int gsGetNutBoundary(gsSolver s, double* nutB);
+
+
+GS_API void gsDestroy(gsSolver s);
+
+GS_API const char* gsLastError(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

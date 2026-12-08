@@ -1,0 +1,22 @@
+# gpuSimpleFoam: the OpenFOAM front end, linked against libgpuSimple (the CUDA
+# part, built by ../../Allwmake with nvcc into FOAM_USER_LIBBIN).
+#   GS_LIBDIR  where libgpuSimple.so (Linux) or gpuSimple.lib (Windows/MinGW) is
+#   GS_RPATH   run-time path to it; set GS_RPATH= (empty) for a Windows build,
+#              where gpuSimple.dll is found beside the executable
+GS_LIBDIR ?= $(FOAM_USER_LIBBIN)
+GS_RPATH ?= -Wl,-rpath,$(GS_LIBDIR)
+
+EXE_INC = \
+    -I$(LIB_SRC)/MomentumTransportModels/momentumTransportModels/lnInclude \
+    -I$(LIB_SRC)/MomentumTransportModels/incompressible/lnInclude \
+    -I$(LIB_SRC)/physicalProperties/lnInclude \
+    -I$(LIB_SRC)/finiteVolume/lnInclude \
+    -I$(LIB_SRC)/meshTools/lnInclude
+
+EXE_LIBS = \
+    -lmomentumTransportModels \
+    -lincompressibleMomentumTransportModels \
+    -lphysicalProperties \
+    -lfiniteVolume \
+    -lmeshTools \
+    -L$(GS_LIBDIR) -lgpuSimple $(GS_RPATH)

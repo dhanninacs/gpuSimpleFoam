@@ -1,0 +1,4 @@
+lnInclude/
+Make/linux64*
+Make/win64*
+Make/*/

@@ -1,0 +1,49 @@
+#!/bin/sh
+#------------------------------------------------------------------------------
+# gpuSimpleFoam - build the CUDA library libgpuSimple with nvcc, then the
+# OpenFOAM front end with wmake.
+#
+# Needs
+#     OpenFOAM 14 (openfoam.org), environment sourced
+#     the CUDA toolkit 12.x (nvcc on PATH, or CUDA_HOME)
+#     AMGX_DIR      an NVIDIA AmgX 2.5 install prefix (include/amgx_c.h,
+#                   lib/libamgxsh.so)
+# Optional
+#     GS_CUDA_ARCH  compute capabilities, default "75 80 86 89"
+#
+# Installs $FOAM_USER_LIBBIN/libgpuSimple.so and
+# $FOAM_USER_APPBIN/gpuSimpleFoam.
+#
+# This file is part of gpuSimpleFoam and is distributed under the GNU General
+# Public License version 3; see the LICENSE file.
+#------------------------------------------------------------------------------
+cd "${0%/*}" || exit 1
+
+if [ -z "$WM_PROJECT_DIR" ] || [ -z "$FOAM_USER_APPBIN" ]; then
+    echo "Allwmake: source the OpenFOAM 14 etc/bashrc first" 1>&2
+    exit 1
+fi
+NVCC=${NVCC:-$(command -v nvcc || echo ${CUDA_HOME:-/usr/local/cuda}/bin/nvcc)}
+if [ ! -x "$NVCC" ]; then
+    echo "Allwmake: nvcc not found (put it on PATH or set CUDA_HOME)" 1>&2
+    exit 1
+fi
+if [ ! -f "$AMGX_DIR/include/amgx_c.h" ]; then
+    echo "Allwmake: set AMGX_DIR to an AmgX install prefix (include/amgx_c.h)" 1>&2
+    exit 1
+fi
+
+gencode=""
+for a in ${GS_CUDA_ARCH:-75 80 86 89}; do
+    gencode="$gencode -gencode arch=compute_$a,code=sm_$a"
+done
+
+mkdir -p "$FOAM_USER_LIBBIN"
+"$NVCC" -O3 -std=c++14 $gencode -Xcompiler -fPIC -shared \
+    -I"$AMGX_DIR/include" src/gpuSimpleFoam/gpuSimple.cu \
+    -L"$AMGX_DIR/lib" -lamgxsh -Xlinker -rpath -Xlinker "$AMGX_DIR/lib" \
+    -o "$FOAM_USER_LIBBIN/libgpuSimple.so" || exit $?
+echo "Built $FOAM_USER_LIBBIN/libgpuSimple.so"
+
+wmake "$@" src/gpuSimpleFoam || exit $?
+echo "Built $FOAM_USER_APPBIN/gpuSimpleFoam"

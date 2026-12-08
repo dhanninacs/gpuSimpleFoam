@@ -1,0 +1,2 @@
+FoamFile { format ascii; class dictionary; object createZonesDict; }
+vegetation { type box; zoneType cell; box (40 -40 0) (300 220 12); }
