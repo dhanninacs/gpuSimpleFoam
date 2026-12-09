@@ -64,6 +64,7 @@ Description
 #include "gpuSimple.h"
 
 #include <chrono>
+#include <string>
 #include <vector>
 
 using namespace Foam;
@@ -758,6 +759,7 @@ int main(int argc, char *argv[])
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
     const atmosphericBoundaryLayer* abl = nullptr;
+    Info<< "gpuSimpleFoam boundary conditions:" << endl;
     forAll(mesh.boundary(), patchi)
     {
         const fvPatch& fvp = mesh.boundary()[patchi];
@@ -774,6 +776,18 @@ int main(int argc, char *argv[])
         }
         const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true);
         const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false);
+        // One log line per patch with the conditions as the case names them,
+        // so a run shows which inlet, wall-function and roughness conditions
+        // it took on.
+        std::string bcLine =
+            "    " + std::string(fvp.name()) + " (" + std::string(fvp.type())
+          + ", " + std::to_string(fvp.size()) + " faces): U "
+          + std::string(U.boundaryField()[patchi].type())
+          + ", p " + std::string(p.boundaryField()[patchi].type());
+        if (!ctl.turbulence)
+        {
+            Info<< bcLine.c_str() << endl;
+        }
         vectorField URef(U.boundaryField()[patchi]);
         if (uType == GS_INLET_OUTLET)
         {
@@ -791,6 +805,11 @@ int main(int argc, char *argv[])
             const int kt = turbCode(k.boundaryField()[patchi].type(), "k");
             const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon");
             const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut");
+            bcLine +=
+                ", k " + std::string(k.boundaryField()[patchi].type())
+              + ", epsilon " + std::string(eps.boundaryField()[patchi].type())
+              + ", nut " + std::string(nut.boundaryField()[patchi].type());
+            Info<< bcLine.c_str() << endl;
             const bool kWall = kt == GS_WALL_FUNCTION;
             const bool eWall = et == GS_WALL_FUNCTION;
             const bool nWall =
