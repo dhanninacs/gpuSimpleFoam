@@ -36,6 +36,10 @@ The discretisation follows OpenFOAM 14 term by term, so a run gives the same ans
 `SIMPLE::nCorrectors` is not used: gpuSimpleFoam always runs one pressure
 corrector per outer iteration. A value other than 1 is reported at start-up.
 
+`Gauss linear limited` applies the limiter to the internal-face non-orthogonal
+correction; boundary faces keep the corrected treatment. `limitMag` is
+supported for `U` only, one constraint per case.
+
 Not supported:
 - `fvConstraints` other than `limitMag` on `U`, and more than one `limitMag`;
 - transient runs;
