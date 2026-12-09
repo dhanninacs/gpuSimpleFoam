@@ -55,8 +55,10 @@ enum gsBc
                                epsilonWallFunction, nut: nutkWallFunction */
     GS_ABL_WALL_FUNCTION = 5, /* nut: nutAtmosphericBoundaryLayerWallFunction
                                 (rough wall, z0 per face) */
-    GS_SPALDING_WALL_FUNCTION = 6 /* nut: nutUSpaldingWallFunction (Spalding's
-                                     law of the wall, all y+) */
+    GS_SPALDING_WALL_FUNCTION = 6, /* nut: nutUSpaldingWallFunction (Spalding's
+                                      law of the wall, all y+) */
+    GS_ROUGH_WALL_FUNCTION = 7 /* nut: nutkRoughWallFunction (sand-grain
+                                  roughness Ks and constant Cs per face) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -110,12 +112,18 @@ typedef struct
                                      GS_ABL_WALL_FUNCTION:
                                      nutAtmosphericBoundaryLayerWallFunction,
                                      GS_SPALDING_WALL_FUNCTION:
-                                     nutUSpaldingWallFunction */
+                                     nutUSpaldingWallFunction,
+                                     GS_ROUGH_WALL_FUNCTION:
+                                     nutkRoughWallFunction */
     const double* bKRef;          /* k fixed/inlet value per boundary face */
     const double* bEpsRef;        /* epsilon fixed/inlet value */
     const double* bY;             /* near-wall distance (wall-function faces) */
-    const double* bZ0;            /* surface roughness z0 (ABL wall-function
-                                     faces) */
+    const double* bZ0;            /* surface roughness per face: z0 on ABL
+                                     wall-function faces, the sand-grain
+                                     height Ks on nutkRoughWallFunction
+                                     faces */
+    const double* bCs;            /* roughness constant Cs
+                                     (nutkRoughWallFunction faces) */
     const int* wallCell;          /* nCells: 1 where epsilon is set by the
                                      wall function */
 } gsMesh;

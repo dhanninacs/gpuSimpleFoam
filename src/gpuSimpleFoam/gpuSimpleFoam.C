@@ -57,6 +57,7 @@ Description
 #include "viscosityModel.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "nutWallFunctionFvPatchScalarField.H"
+#include "nutkRoughWallFunctionFvPatchScalarField.H"
 #include "atmosphericBoundaryLayer.H"
 #include <cstring>
 
@@ -102,7 +103,8 @@ void refuse(const string& what)
         << " porosityForce models, a limitMag fvConstraint on U, and RAS"
         << " kEpsilon or realizableKE with bounded Gauss limitedLinear or upwind"
         << " k/epsilon convection, kqRWallFunction, epsilonWallFunction and"
-        << " nutkWallFunction, nutUSpaldingWallFunction or"
+        << " nutkWallFunction, nutkRoughWallFunction,"
+        << " nutUSpaldingWallFunction or"
         << " nutAtmosphericBoundaryLayerWallFunction."
         << " Use foamRun -solver incompressibleFluid for this case."
         << exit(FatalError);
@@ -138,6 +140,10 @@ int turbCode(const word& type, const word& field)
     if (field == "nut" && type == "nutAtmosphericBoundaryLayerWallFunction")
     {
         return GS_ABL_WALL_FUNCTION;
+    }
+    if (field == "nut" && type == "nutkRoughWallFunction")
+    {
+        return GS_ROUGH_WALL_FUNCTION;
     }
     if (field == "nut" && type == "nutUSpaldingWallFunction")
     {
@@ -735,7 +741,7 @@ int main(int argc, char *argv[])
     autoPtr<viscosityModel> viscosity;
     autoPtr<incompressible::momentumTransportModel> turbulence;
     std::vector<int> bKType, bEpsType, bNutType, wallCell;
-    std::vector<double> bKRef, bEpsRef, bY, bZ0;
+    std::vector<double> bKRef, bEpsRef, bY, bZ0, bCs;
     if (ctl.turbulence)
     {
         viscosity = viscosityModel::New(mesh);
@@ -744,6 +750,7 @@ int main(int argc, char *argv[])
         bKType.resize(nB); bEpsType.resize(nB); bNutType.resize(nB);
         bKRef.assign(nB, 0); bEpsRef.assign(nB, 0); bY.assign(nB, 0);
         bZ0.assign(nB, 0);
+        bCs.assign(nB, 0);
         wallCell.assign(nC, 0);
     }
 
@@ -789,7 +796,8 @@ int main(int argc, char *argv[])
             const bool nWall =
                 nt == GS_WALL_FUNCTION
              || nt == GS_ABL_WALL_FUNCTION
-             || nt == GS_SPALDING_WALL_FUNCTION;
+             || nt == GS_SPALDING_WALL_FUNCTION
+             || nt == GS_ROUGH_WALL_FUNCTION;
             if (kWall != eWall || eWall != nWall)
             {
                 refuse("patch " + fvp.name() + " without the matching k, epsilon and nut wall functions together");
@@ -804,7 +812,12 @@ int main(int argc, char *argv[])
             {
                 eRef = refCast<const mixedFvPatchScalarField>(eps.boundaryField()[patchi]).refValue();
             }
-            if (nt == GS_WALL_FUNCTION || nt == GS_SPALDING_WALL_FUNCTION)
+            if
+            (
+                nt == GS_WALL_FUNCTION
+             || nt == GS_SPALDING_WALL_FUNCTION
+             || nt == GS_ROUGH_WALL_FUNCTION
+            )
             {
                 const nutWallFunctionFvPatchScalarField& nw =
                     refCast<const nutWallFunctionFvPatchScalarField>(nut.boundaryField()[patchi]);
@@ -816,6 +829,20 @@ int main(int argc, char *argv[])
                 ctl.wfKappa = nw.kappa();
                 ctl.wfE = nw.E();
                 ctl.wfYPlusLam = nw.yPlusLam();
+            }
+            if (nt == GS_ROUGH_WALL_FUNCTION)
+            {
+                const nutkRoughWallFunctionFvPatchScalarField& rw =
+                    refCast<const nutkRoughWallFunctionFvPatchScalarField>
+                    (
+                        nut.boundaryField()[patchi]
+                    );
+                const label b0 = fvp.start() - nF;
+                forAll(fvp, i)
+                {
+                    bZ0[b0 + i] = rw.Ks()[i];
+                    bCs[b0 + i] = rw.Cs()[i];
+                }
             }
             if (nt == GS_ABL_WALL_FUNCTION)
             {
@@ -901,6 +928,7 @@ int main(int argc, char *argv[])
     gm.bEpsRef = ctl.turbulence ? bEpsRef.data() : nullptr;
     gm.bY = ctl.turbulence ? bY.data() : nullptr;
     gm.bZ0 = ctl.turbulence ? bZ0.data() : nullptr;
+    gm.bCs = ctl.turbulence ? bCs.data() : nullptr;
     gm.wallCell = ctl.turbulence ? wallCell.data() : nullptr;
 
     Info<< "gpuSimpleFoam: " << nC << " cells, nu " << ctl.nu
