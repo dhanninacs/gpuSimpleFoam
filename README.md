@@ -24,7 +24,7 @@ The discretisation follows OpenFOAM 14 term by term, so a run gives the same ans
 | | Supported |
 | --- | --- |
 | Solver | steady, incompressible, SIMPLE (`solver incompressibleFluid;`) |
-| Turbulence | laminar; RAS `kEpsilon` or `realizableKE` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction`, `nutUSpaldingWallFunction`, or the atmospheric-boundary-layer `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
+| Turbulence | laminar; RAS `kEpsilon` or `realizableKE` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, or the atmospheric-boundary-layer `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
 | Gradients | `Gauss linear`, `cellLimited Gauss linear <k>` |
 | Convection | `bounded Gauss upwind / linear / linearUpwind` for U; `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>` for k and epsilon |
 | Laplacians | `Gauss linear corrected` / `uncorrected` / `limited <coefficient>` |

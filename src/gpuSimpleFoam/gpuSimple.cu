@@ -164,7 +164,7 @@ struct DMesh
     int *limCell;
     //- kEpsilon boundary types, values and wall data (NULL: laminar)
     int *bKType, *bEpsType, *bNutType, *wallCell;
-    double *bKRef, *bEpsRef, *bY, *bZ0;
+    double *bKRef, *bEpsRef, *bY, *bZ0, *bCs;
     //- cell -> faces: f for an owned face, ~f for a neighbour face
     int *cfStart, *cfFace;
     //- cell -> the cell across each of those faces
@@ -1744,6 +1744,39 @@ __global__ void kNutB
         const double Edash = (y + z0)/z0;
         v = ctl.nu*(yPlus*ctl.ablKappa/log(fmax(Edash, 1.0 + 1e-4)) - 1.0);
     }
+    else if (t == GS_ROUGH_WALL_FUNCTION)
+    {
+        // OpenFOAM's nutkRoughWallFunction::nut() and E(KsPlus, Cs)
+        const double uStar = pow(ctl.wfCmu, 0.25)*sqrt(k[c]);
+        const double KsPlus = uStar*m.bZ0[b]/ctl.nu;
+        const double Cs = m.bCs[b];
+        double E = ctl.wfE;
+        if (KsPlus >= 90.0)
+        {
+            E /= 1.0 + Cs*KsPlus;
+        }
+        else if (KsPlus >= 2.25)
+        {
+            E /= pow
+            (
+                (KsPlus - 2.25)/87.75 + Cs*KsPlus,
+                sin(0.4258*(log(KsPlus) - 0.811))
+            );
+        }
+        const double yPlus =
+            fmax(uStar*m.bY[b]/ctl.nu, 2.718281828459045/E);
+        // limited to a factor of two per iteration, as OpenFOAM does
+        const double old = nutb[b];
+        v = fmax
+        (
+            fmin
+            (
+                ctl.nu*fmax(yPlus*ctl.wfKappa/log(E*yPlus) - 1.0, 0.0),
+                fmax(2.0*old, ctl.nu)
+            ),
+            0.5*old
+        );
+    }
     else if (t == GS_SPALDING_WALL_FUNCTION)
     {
         // OpenFOAM's nutUSpaldingWallFunction::nut() and calcUTau()
@@ -2064,11 +2097,12 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
         m.bEpsRef = s.track(dcopy(h.bEpsRef, m.nB));
         m.bY = s.track(dcopy(h.bY, m.nB));
         m.bZ0 = h.bZ0 ? s.track(dcopy(h.bZ0, m.nB)) : nullptr;
+        m.bCs = h.bCs ? s.track(dcopy(h.bCs, m.nB)) : nullptr;
     }
     else
     {
         m.bKType = m.bEpsType = m.bNutType = m.wallCell = nullptr;
-        m.bKRef = m.bEpsRef = m.bY = m.bZ0 = nullptr;
+        m.bKRef = m.bEpsRef = m.bY = m.bZ0 = m.bCs = nullptr;
     }
 
     double tv = 0;
