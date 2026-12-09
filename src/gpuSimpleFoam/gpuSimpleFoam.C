@@ -49,6 +49,7 @@ Description
 #include "fvc.H"
 #include "fvm.H"
 #include "IOdictionary.H"
+#include "dlLibraryTable.H"
 #include "OStringStream.H"
 #include "Switch.H"
 #include "mixedFvPatchFields.H"
@@ -191,6 +192,12 @@ int main(int argc, char *argv[])
     #include "setRootCase.H"
     #include "createTime.H"
     #include "createMesh.H"
+
+    // The momentum transport model constructs OpenFOAM's fvConstraints from
+    // system/fvConstraints. foamRun gets the constraint types from the solver
+    // module it loads; nothing here refers to that library, so a link flag
+    // alone is dropped on Windows and the type table is empty at run time.
+    libs.open("libfvConstraints.so");
 
     Info<< "Reading field p\n" << endl;
     volScalarField p
