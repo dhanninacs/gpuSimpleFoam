@@ -56,6 +56,7 @@ Description
 #include "viscosityModel.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "nutWallFunctionFvPatchScalarField.H"
+#include "atmosphericBoundaryLayer.H"
 #include <cstring>
 
 #include "gpuSimple.h"
@@ -93,11 +94,15 @@ void refuse(const string& what)
         << "It covers steady laminar incompressible flow with Gauss linear"
         << " (or, for U, cellLimited Gauss linear) gradients, (bounded) Gauss"
         << " upwind/linear/linearUpwind convection, Gauss linear"
-        << " corrected/uncorrected Laplacians, fixedValue, noSlip,"
-        << " zeroGradient, inletOutlet (U) and symmetry conditions on patch,"
-        << " wall and symmetry patches, a DarcyForchheimer porosityForce, and"
-        << " RAS kEpsilon with bounded Gauss limitedLinear k/epsilon convection,"
-        << " kqRWallFunction, epsilonWallFunction and nutkWallFunction."
+        << " corrected/uncorrected/limited Laplacians, fixedValue, noSlip,"
+        << " zeroGradient, slip, inletOutlet (U), the atmospheric-boundary-layer"
+        << " inlet and nut wall-function conditions, and symmetry conditions on"
+        << " patch, wall and symmetry patches, one or more DarcyForchheimer"
+        << " porosityForce models, a limitMag fvConstraint on U, and RAS"
+        << " kEpsilon or realizableKE with bounded Gauss limitedLinear or upwind"
+        << " k/epsilon convection, kqRWallFunction, epsilonWallFunction and"
+        << " nutkWallFunction, nutUSpaldingWallFunction or"
+        << " nutAtmosphericBoundaryLayerWallFunction."
         << " Use foamRun -solver incompressibleFluid for this case."
         << exit(FatalError);
 }
@@ -109,7 +114,7 @@ int turbCode(const word& type, const word& field)
     {
         return GS_FIXED_VALUE;
     }
-    if (type == "zeroGradient" || type == "symmetry" || type == "symmetryPlane")
+    if (type == "zeroGradient" || type == "symmetry" || type == "symmetryPlane" || type == "slip")
     {
         return GS_ZERO_GRADIENT;
     }
@@ -117,9 +122,25 @@ int turbCode(const word& type, const word& field)
     {
         return GS_INLET_OUTLET;
     }
+    if
+    (
+        (field == "k" && type == "atmosphericBoundaryLayerTurbulentKineticEnergy")
+     || (field == "epsilon" && type == "atmosphericBoundaryLayerTurbulentEpsilon")
+    )
+    {
+        return GS_INLET_OUTLET;
+    }
     if (field == "nut" && type == "calculated")
     {
         return GS_FIXED_VALUE;
+    }
+    if (field == "nut" && type == "nutAtmosphericBoundaryLayerWallFunction")
+    {
+        return GS_ABL_WALL_FUNCTION;
+    }
+    if (field == "nut" && type == "nutUSpaldingWallFunction")
+    {
+        return GS_SPALDING_WALL_FUNCTION;
     }
     if
     (
@@ -149,7 +170,12 @@ int bcCode(const word& type, const char* field, const bool vector)
         // a scalar's symmetry condition is zero gradient
         return vector ? GS_SYMMETRY : GS_ZERO_GRADIENT;
     }
-    if (vector && type == "inletOutlet")
+    if (type == "slip")
+    {
+        // slip is symmetry for vectors and zero gradient for scalars
+        return vector ? GS_SYMMETRY : GS_ZERO_GRADIENT;
+    }
+    if (vector && (type == "inletOutlet" || type == "atmosphericBoundaryLayerVelocity"))
     {
         return GS_INLET_OUTLET;
     }
@@ -268,18 +294,33 @@ int main(int argc, char *argv[])
         {
             const dictionary& gd = schemes.subDict("gradSchemes");
             double llK = -1;
+            int turbConv = -1;
             for (const word& f : {word("k"), word("epsilon")})
             {
                 const string sc = entryText(d, "div(phi," + f + ")");
-                IStringStream is(sc);
-                const word b(is), g(is), l(is);
-                scalar kk = -1;
-                is >> kk;
-                if (b != "bounded" || g != "Gauss" || l != "limitedLinear" || kk <= 0 || (llK > 0 && kk != llK))
+                int conv;
+                if (sc == "bounded Gauss upwind")
                 {
-                    refuse("convection scheme '" + sc + "' for div(phi," + f + ") (bounded Gauss limitedLinear, one coefficient)");
+                    conv = 1;
                 }
-                llK = kk;
+                else
+                {
+                    IStringStream is(sc);
+                    const word b(is), g(is), l(is);
+                    scalar kk = -1;
+                    is >> kk;
+                    if (b != "bounded" || g != "Gauss" || l != "limitedLinear" || kk <= 0 || (llK > 0 && kk != llK))
+                    {
+                        refuse("convection scheme '" + sc + "' for div(phi," + f + ") (bounded Gauss upwind or bounded Gauss limitedLinear, one coefficient)");
+                    }
+                    llK = kk;
+                    conv = 0;
+                }
+                if (turbConv >= 0 && conv != turbConv)
+                {
+                    refuse("different convection schemes for div(phi,k) and div(phi,epsilon)");
+                }
+                turbConv = conv;
 
                 const string gs = entryText(gd, "grad(" + f + ")");
                 double lim = 0;
@@ -298,6 +339,7 @@ int main(int argc, char *argv[])
                 if (f == "k") ctl.gradKLimit = lim; else ctl.gradEpsLimit = lim;
             }
             ctl.limitedLinearK = llK;
+            ctl.turbConvection = turbConv;
             const dictionary& ld = schemes.subDict("laplacianSchemes");
             const string lu = entryText(ld, "laplacian(nuEff,U)");
             if
@@ -326,7 +368,33 @@ int main(int argc, char *argv[])
         }
         if (a == "Gauss linear corrected") ctl.laplacianCorrected = 1;
         else if (a == "Gauss linear uncorrected") ctl.laplacianCorrected = 0;
-        else refuse("Laplacian scheme '" + a + "'");
+        else
+        {
+            IStringStream is(a);
+            const word gauss(is), linear(is), limited(is);
+            if (gauss != "Gauss" || linear != "linear" || limited != "limited")
+            {
+                refuse("Laplacian scheme '" + a + "'");
+            }
+            token tk(is);
+            if (tk.isWord() && tk.wordToken() == "corrected")
+            {
+                is >> ctl.laplacianLimit;
+            }
+            else if (tk.isNumber())
+            {
+                ctl.laplacianLimit = tk.number();
+            }
+            else
+            {
+                refuse("Laplacian scheme '" + a + "' (limited [corrected] <coefficient>)");
+            }
+            if (ctl.laplacianLimit < 0 || ctl.laplacianLimit > 1)
+            {
+                refuse("the Laplacian limiter coefficient (0..1)");
+            }
+            ctl.laplacianCorrected = 2;
+        }
 
         const string i = entryText(schemes.subDict("interpolationSchemes"), "default");
         if (i != "linear")
@@ -345,22 +413,38 @@ int main(int argc, char *argv[])
         {
             const dictionary& ras = mt.subDict("RAS");
             const word model(ras.lookup("model"));
-            if (model != "kEpsilon")
+            if (model != "kEpsilon" && model != "realizableKE")
             {
-                refuse("the RAS model " + model + " (kEpsilon only)");
+                refuse("the RAS model " + model + " (kEpsilon or realizableKE)");
             }
             if (!ras.lookupOrDefault<Switch>("turbulence", true))
             {
                 refuse("RAS turbulence off");
             }
-            const dictionary& kc = ras.optionalSubDict("kEpsilonCoeffs");
             ctl.turbulence = 1;
-            ctl.Cmu = kc.lookupOrDefault<scalar>("Cmu", 0.09);
-            ctl.C1 = kc.lookupOrDefault<scalar>("C1", 1.44);
-            ctl.C2 = kc.lookupOrDefault<scalar>("C2", 1.92);
-            ctl.C3 = kc.lookupOrDefault<scalar>("C3", 0);
-            ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
-            ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.3);
+            if (model == "kEpsilon")
+            {
+                const dictionary& kc = ras.optionalSubDict("kEpsilonCoeffs");
+                ctl.realizable = 0;
+                ctl.Cmu = kc.lookupOrDefault<scalar>("Cmu", 0.09);
+                ctl.C1 = kc.lookupOrDefault<scalar>("C1", 1.44);
+                ctl.C2 = kc.lookupOrDefault<scalar>("C2", 1.92);
+                ctl.C3 = kc.lookupOrDefault<scalar>("C3", 0);
+                ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
+                ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.3);
+            }
+            else
+            {
+                const dictionary& kc = ras.optionalSubDict("realizableKECoeffs");
+                ctl.realizable = 1;
+                ctl.A0 = kc.lookupOrDefault<scalar>("A0", 4.0);
+                ctl.C2 = kc.lookupOrDefault<scalar>("C2", 1.9);
+                ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
+                ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.2);
+                ctl.Cmu = 0.09;   // rCmu is per cell; this is yPlus/BC fallback
+                ctl.boundCmu = 0.09;
+            }
+            if (!ctl.realizable) ctl.boundCmu = ctl.Cmu;
             ctl.kMin = ras.lookupOrDefault<scalar>("kMin", small);
             ctl.nutMaxCoeff = ras.lookupOrDefault<scalar>("nutMaxCoeff", 1e5);
         }
@@ -392,15 +476,67 @@ int main(int argc, char *argv[])
         ctl.nu = dimensionedScalar("nu", dimensionSet(0, 2, -1, 0, 0), pp).value();
     }
 
-    if
-    (
-        isFile(runTime.system()/"fvConstraints")
-     || isFile(runTime.constant()/"fvConstraints")
-    )
+    std::vector<int> limCell;
     {
-        refuse("fvConstraints (none yet)");
+        const bool inSystem = isFile(runTime.system()/"fvConstraints");
+        if (inSystem || isFile(runTime.constant()/"fvConstraints"))
+        {
+            const IOdictionary fc
+            (
+                IOobject
+                (
+                    "fvConstraints", inSystem ? runTime.system() : runTime.constant(),
+                    mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false
+                )
+            );
+            forAllConstIter(dictionary, fc, iter)
+            {
+                if (!iter().isDict()) continue;
+                const dictionary& md = iter().dict();
+                const word type(md.lookup("type"));
+                if (type != "limitMag")
+                {
+                    refuse("the fvConstraint " + iter().keyword() + " (" + type + "; limitMag only)");
+                }
+                if (ctl.limitMag)
+                {
+                    refuse("more than one limitMag constraint (one is supported)");
+                }
+                const dictionary& cd =
+                    md.found("limitMag") ? md.subDict("limitMag")
+                  : md.found("limitMagCoeffs") ? md.subDict("limitMagCoeffs")
+                  : md;
+                const word field(cd.lookupOrDefault<word>("field", "U"));
+                if (field != "U")
+                {
+                    refuse("limitMag on field " + field + " (U only)");
+                }
+                if (cd.isDict("cellZone"))
+                {
+                    refuse("a dictionary limitMag cellZone (a name or \"all\" only)");
+                }
+                const word zone(cd.lookupOrDefault<word>("cellZone", "all"));
+                ctl.limitMagMax = cd.lookup<scalar>("max");
+                ctl.limitMagAll = (zone == "all");
+                limCell.assign(mesh.nCells(), ctl.limitMagAll ? 1 : 0);
+                if (!ctl.limitMagAll)
+                {
+                    const label zi = mesh.cellZones().findIndex(zone);
+                    if (zi < 0)
+                    {
+                        refuse("the limitMag cellZone " + zone + " (not found)");
+                    }
+                    for (const label c : mesh.cellZones()[zi]) limCell[c] = 1;
+                }
+                ctl.limitMag = 1;
+                Info<< "limitMag " << iter().keyword() << ": |U| <= "
+                    << ctl.limitMagMax << " on "
+                    << (ctl.limitMagAll ? word("all cells") : zone) << endl;
+            }
+        }
     }
     std::vector<int> porCell;
+    std::vector<double> porD, porF;
     {
         const bool inSystem = isFile(runTime.system()/"fvModels");
         if (inSystem || isFile(runTime.constant()/"fvModels"))
@@ -413,18 +549,21 @@ int main(int argc, char *argv[])
                     mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false
                 )
             );
-            label n = 0;
             forAllConstIter(dictionary, fm, iter)
             {
                 if (!iter().isDict()) continue;
                 const dictionary& md = iter().dict();
                 const word type(md.lookup("type"));
-                if (type != "porosityForce" || n++)
+                if (type != "porosityForce")
                 {
-                    refuse("the fvModel " + iter().keyword() + " (" + type + "; one porosityForce only)");
+                    refuse("the fvModel " + iter().keyword() + " (" + type + "; only porosityForce)");
                 }
+                // OpenFOAM's fvModel::coeffs(): <type> or <type>Coeffs, else
+                // the fvModel dictionary itself
                 const dictionary& pd =
-                    md.found("porosityForce") ? md.subDict("porosityForce") : md;
+                    md.found("porosityForce") ? md.subDict("porosityForce")
+                  : md.found("porosityForceCoeffs") ? md.subDict("porosityForceCoeffs")
+                  : md;
                 const word ptype(pd.lookup("type"));
                 if (ptype != "DarcyForchheimer")
                 {
@@ -449,21 +588,26 @@ int main(int argc, char *argv[])
                 F.xx() = 0.5*fXYZ.x(); F.yy() = 0.5*fXYZ.y(); F.zz() = 0.5*fXYZ.z();
                 D = cs->R().transform(Zero, D);
                 F = cs->R().transform(Zero, F);
-                for (direction k = 0; k < 9; k++)
-                {
-                    ctl.porD[k] = D[k];
-                    ctl.porF[k] = F[k];
-                }
                 const word zone(pd.lookup("cellZone"));
                 const label zi = mesh.cellZones().findIndex(zone);
                 if (zi < 0)
                 {
                     refuse("the porous cellZone " + zone + " (not found)");
                 }
-                porCell.assign(mesh.nCells(), 0);
+                if (porD.empty())
+                {
+                    porD.assign(9*mesh.nCells(), 0);
+                    porF.assign(9*mesh.nCells(), 0);
+                    porCell.assign(mesh.nCells(), 0);
+                }
                 for (const label c : mesh.cellZones()[zi])
                 {
                     porCell[c] = 1;
+                    for (direction k = 0; k < 9; k++)
+                    {
+                        porD[9*c + k] += D[k];
+                        porF[9*c + k] += F[k];
+                    }
                 }
                 ctl.porosity = 1;
                 Info<< "porosityForce " << iter().keyword() << ": zone " << zone
@@ -478,6 +622,17 @@ int main(int argc, char *argv[])
     if (simple.lookupOrDefault<Switch>("consistent", false))
     {
         refuse("SIMPLE consistent yes (SIMPLEC)");
+    }
+    {
+        const label nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
+        if (nCorr != 1)
+        {
+            WarningInFunction
+                << "SIMPLE.nCorrectors is " << nCorr << "; gpuSimpleFoam runs"
+                << " one pressure corrector per outer iteration, so the value"
+                << " is ignored. Set nCorrectors 1 for a like-for-like"
+                << " comparison with foamRun." << endl;
+        }
     }
     ctl.nNonOrthCorr = simple.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
     ctl.alphaU =
@@ -571,7 +726,7 @@ int main(int argc, char *argv[])
     autoPtr<viscosityModel> viscosity;
     autoPtr<incompressible::momentumTransportModel> turbulence;
     std::vector<int> bKType, bEpsType, bNutType, wallCell;
-    std::vector<double> bKRef, bEpsRef, bY;
+    std::vector<double> bKRef, bEpsRef, bY, bZ0;
     if (ctl.turbulence)
     {
         viscosity = viscosityModel::New(mesh);
@@ -579,12 +734,14 @@ int main(int argc, char *argv[])
         turbulence->validate();
         bKType.resize(nB); bEpsType.resize(nB); bNutType.resize(nB);
         bKRef.assign(nB, 0); bEpsRef.assign(nB, 0); bY.assign(nB, 0);
+        bZ0.assign(nB, 0);
         wallCell.assign(nC, 0);
     }
 
     std::vector<int> bCell(nB), bUType(nB), bPType(nB);
     std::vector<double> bSf(3*nB), bMagSf(nB), bDelta(nB), Ub(3*nB), pb(nB);
     std::vector<double> bURef(3*nB), bD(3*nB);
+    const atmosphericBoundaryLayer* abl = nullptr;
     forAll(mesh.boundary(), patchi)
     {
         const fvPatch& fvp = mesh.boundary()[patchi];
@@ -618,13 +775,15 @@ int main(int argc, char *argv[])
             const int kt = turbCode(k.boundaryField()[patchi].type(), "k");
             const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon");
             const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut");
-            if
-            (
-                (kt == GS_WALL_FUNCTION) != (et == GS_WALL_FUNCTION)
-             || (et == GS_WALL_FUNCTION) != (nt == GS_WALL_FUNCTION)
-            )
+            const bool kWall = kt == GS_WALL_FUNCTION;
+            const bool eWall = et == GS_WALL_FUNCTION;
+            const bool nWall =
+                nt == GS_WALL_FUNCTION
+             || nt == GS_ABL_WALL_FUNCTION
+             || nt == GS_SPALDING_WALL_FUNCTION;
+            if (kWall != eWall || eWall != nWall)
             {
-                refuse("patch " + fvp.name() + " without kqRWallFunction, epsilonWallFunction and nutkWallFunction together");
+                refuse("patch " + fvp.name() + " without the matching k, epsilon and nut wall functions together");
             }
             scalarField kRef(k.boundaryField()[patchi]);
             scalarField eRef(eps.boundaryField()[patchi]);
@@ -636,7 +795,7 @@ int main(int argc, char *argv[])
             {
                 eRef = refCast<const mixedFvPatchScalarField>(eps.boundaryField()[patchi]).refValue();
             }
-            if (nt == GS_WALL_FUNCTION)
+            if (nt == GS_WALL_FUNCTION || nt == GS_SPALDING_WALL_FUNCTION)
             {
                 const nutWallFunctionFvPatchScalarField& nw =
                     refCast<const nutWallFunctionFvPatchScalarField>(nut.boundaryField()[patchi]);
@@ -649,8 +808,21 @@ int main(int argc, char *argv[])
                 ctl.wfE = nw.E();
                 ctl.wfYPlusLam = nw.yPlusLam();
             }
+            if (nt == GS_ABL_WALL_FUNCTION)
+            {
+                if (!abl)
+                {
+                    abl = &atmosphericBoundaryLayer::New(mesh);
+                }
+                const vectorField cCf(fvp.Cf());
+                const scalarField z0s(abl->z0(cCf));
+                const label b0 = fvp.start() - nF;
+                forAll(fvp, i) bZ0[b0 + i] = z0s[i];
+                ctl.ablCmu = abl->Cmu();
+                ctl.ablKappa = abl->kappa();
+            }
             const scalarField* yp =
-                nt == GS_WALL_FUNCTION ? &turbulence->yb()[patchi] : nullptr;
+                nWall ? &turbulence->yb()[patchi] : nullptr;
             const label b0 = fvp.start() - nF;
             forAll(fvp, i)
             {
@@ -710,22 +882,30 @@ int main(int argc, char *argv[])
     gm.bD = bD.data();
     gm.bURef = bURef.data();
     gm.porCell = porCell.empty() ? nullptr : porCell.data();
+    gm.porD = ctl.porosity ? porD.data() : nullptr;
+    gm.porF = ctl.porosity ? porF.data() : nullptr;
+    gm.limCell = ctl.limitMag ? limCell.data() : nullptr;
     gm.bKType = ctl.turbulence ? bKType.data() : nullptr;
     gm.bEpsType = ctl.turbulence ? bEpsType.data() : nullptr;
     gm.bNutType = ctl.turbulence ? bNutType.data() : nullptr;
     gm.bKRef = ctl.turbulence ? bKRef.data() : nullptr;
     gm.bEpsRef = ctl.turbulence ? bEpsRef.data() : nullptr;
     gm.bY = ctl.turbulence ? bY.data() : nullptr;
+    gm.bZ0 = ctl.turbulence ? bZ0.data() : nullptr;
     gm.wallCell = ctl.turbulence ? wallCell.data() : nullptr;
 
     Info<< "gpuSimpleFoam: " << nC << " cells, nu " << ctl.nu
         << ", convection " << (ctl.bounded ? "bounded " : "")
         << (ctl.convection == GS_UPWIND ? "upwind" : ctl.convection == GS_LINEAR ? "linear" : "linearUpwind")
         << ", grad(U) " << (ctl.gradULimit > 0 ? "cellLimited " : "") << "Gauss linear"
-        << ", Laplacian " << (ctl.laplacianCorrected ? "corrected" : "uncorrected")
+        << ", Laplacian "
+        << (ctl.laplacianCorrected == 2 ? "limited" : ctl.laplacianCorrected ? "corrected" : "uncorrected")
         << ", relaxation U " << ctl.alphaU << " p " << ctl.alphaP
         << ", pRefCell " << ctl.pRefCell
-        << (ctl.turbulence ? ", RAS kEpsilon with wall functions" : ", laminar")
+        << (ctl.turbulence
+              ? (ctl.realizable ? ", RAS realizableKE with wall functions"
+                                : ", RAS kEpsilon with wall functions")
+              : ", laminar")
         << nl << endl;
 
     gsSolver gs = gsCreate(&gm, &ctl);

@@ -24,17 +24,20 @@ The discretisation follows OpenFOAM 14 term by term, so a run gives the same ans
 | | Supported |
 | --- | --- |
 | Solver | steady, incompressible, SIMPLE (`solver incompressibleFluid;`) |
-| Turbulence | laminar; RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` |
+| Turbulence | laminar; RAS `kEpsilon` or `realizableKE` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction`, `nutUSpaldingWallFunction`, or the atmospheric-boundary-layer `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
 | Gradients | `Gauss linear`, `cellLimited Gauss linear <k>` |
-| Convection | `bounded Gauss upwind / linear / linearUpwind` for U; `bounded Gauss limitedLinear <k>` for k and epsilon |
-| Laplacians | `Gauss linear corrected` / `uncorrected` |
-| Boundaries | `fixedValue`, `noSlip`, `zeroGradient`, `inletOutlet`, `symmetry` / `symmetryPlane`, walls |
-| fvModels | one `porosityForce` (`DarcyForchheimer`, any coordinate system) |
+| Convection | `bounded Gauss upwind / linear / linearUpwind` for U; `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>` for k and epsilon |
+| Laplacians | `Gauss linear corrected` / `uncorrected` / `limited <coefficient>` |
+| Boundaries | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `inletOutlet`, `atmosphericBoundaryLayerVelocity` / `...TurbulentKineticEnergy` / `...TurbulentEpsilon`, `symmetry` / `symmetryPlane`, walls |
+| fvModels | one or more `porosityForce` (`DarcyForchheimer`, any coordinate system); the coefficients may be in `porosityForce` or `porosityForceCoeffs` |
+| fvConstraints | one `limitMag` on `U` (`max`, with `cellZone all` or a named cellZone) |
 | Linear solvers | AmgX PCG with classical AMG for p; GPU Jacobi sweeps for U, k and epsilon, reported with OpenFOAM's normalised residual |
 
+`SIMPLE::nCorrectors` is not used: gpuSimpleFoam always runs one pressure
+corrector per outer iteration. A value other than 1 is reported at start-up.
+
 Not supported:
-- `fvConstraints`;
-- other turbulence models;
+- `fvConstraints` other than `limitMag` on `U`, and more than one `limitMag`;
 - transient runs;
 - MPI or multiple GPUs.
 

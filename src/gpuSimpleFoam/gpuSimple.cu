@@ -156,11 +156,15 @@ struct DMesh
     double *w, *Sf, *magSf, *nodc, *corr, *dO, *dN, *V;
     int *bCell, *bUType, *bPType;
     double *bSf, *bMagSf, *bDelta, *bD, *bURef;
-    //- 1 in the porous zone (NULL: no porosity)
+    //- 1 in a porous zone (NULL: no porosity), and D/F per cell (row-major
+    //  9 per cell, F = f/2), summed over overlapping zones
     int *porCell;
+    double *porD, *porF;
+    //- 1 where fvConstraint limitMag applies (NULL: none)
+    int *limCell;
     //- kEpsilon boundary types, values and wall data (NULL: laminar)
     int *bKType, *bEpsType, *bNutType, *wallCell;
-    double *bKRef, *bEpsRef, *bY;
+    double *bKRef, *bEpsRef, *bY, *bZ0;
     //- cell -> faces: f for an owned face, ~f for a neighbour face
     int *cfStart, *cfFace;
     //- cell -> the cell across each of those faces
@@ -424,7 +428,7 @@ struct UCoeffs
 __global__ void kUFaces
 (
     const DMesh m, const gsControls ctl, const double* phi, const double* G,
-    UCoeffs u
+    const double* U, UCoeffs u
 )
 {
     const int f = blockIdx.x*blockDim.x + threadIdx.x;
@@ -464,12 +468,31 @@ __global__ void kUFaces
     if (ctl.laplacianCorrected)
     {
         const double gm = nuf*m.magSf[f];
+        double cj[3] = {0, 0, 0};
         for (int j = 0; j < 3; j++)
         {
-            double cj = 0;
-            for (int i = 0; i < 3; i++) cj += m.corr[3*f+i]*Gf[3*i+j];
-            e[j] += gm*cj;
+            for (int i = 0; i < 3; i++) cj[j] += m.corr[3*f+i]*Gf[3*i+j];
         }
+        if (ctl.laplacianCorrected == 2)
+        {
+            // limitedSnGrad: scale the non-orthogonal correction so that it
+            // does not exceed coefficient * the orthogonal part
+            double magCorr = 0, magOrth = 0;
+            for (int j = 0; j < 3; j++)
+            {
+                magCorr += cj[j]*cj[j];
+                const double d = m.nodc[f]*(U[3*n+j] - U[3*o+j]);
+                magOrth += d*d;
+            }
+            const double lim = fmin
+            (
+                ctl.laplacianLimit*sqrt(magOrth)
+               /((1.0 - ctl.laplacianLimit)*sqrt(magCorr) + 1e-15),
+                1.0
+            );
+            for (int j = 0; j < 3; j++) cj[j] *= lim;
+        }
+        for (int j = 0; j < 3; j++) e[j] += gm*cj[j];
     }
     double sd[3];
     sDotDev2T(m.Sf + 3*f, Gf, sd);
@@ -605,14 +628,16 @@ __global__ void kUCells
         D0 -= netPhi;
     }
 
-    // porosityForce, DarcyForchheimer: Cd = nu D + |U| F;
-    // diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U
+    // porosityForce, DarcyForchheimer, summed over the zones:
+    // Cd = nu D + |U| F; diag += V tr(Cd), source -= V (Cd - I tr(Cd)).U
     if (ctl.porosity && m.porCell[c])
     {
         const double* uc = U + 3*c;
+        const double* D9 = m.porD + 9*c;
+        const double* F9 = m.porF + 9*c;
         const double mU = sqrt(uc[0]*uc[0] + uc[1]*uc[1] + uc[2]*uc[2]);
         double Cd[9];
-        for (int k = 0; k < 9; k++) Cd[k] = ctl.nu*ctl.porD[k] + mU*ctl.porF[k];
+        for (int k = 0; k < 9; k++) Cd[k] = ctl.nu*D9[k] + mU*F9[k];
         const double tr = Cd[0] + Cd[4] + Cd[8];
         const double V = m.V[c];
         D0 += V*tr;
@@ -917,7 +942,8 @@ __global__ void kPBFaces
 //- Non-orthogonal correction flux of the pressure Laplacian on internal faces
 __global__ void kPCorr
 (
-    const DMesh m, const double* rAU, const double* gp, double* fc
+    const DMesh m, const gsControls ctl, const double* rAU, const double* gp,
+    const double* p, double* fc
 )
 {
     const int f = blockIdx.x*blockDim.x + threadIdx.x;
@@ -928,6 +954,17 @@ __global__ void kPCorr
     for (int j = 0; j < 3; j++)
     {
         s += m.corr[3*f+j]*(wf*gp[3*o+j] + (1.0 - wf)*gp[3*n+j]);
+    }
+    if (ctl.laplacianCorrected == 2)
+    {
+        const double orth = m.nodc[f]*(p[n] - p[o]);
+        const double lim = fmin
+        (
+            ctl.laplacianLimit*fabs(orth)
+           /((1.0 - ctl.laplacianLimit)*fabs(s) + 1e-15),
+            1.0
+        );
+        s *= lim;
     }
     fc[f] = (wf*rAU[o] + (1.0 - wf)*rAU[n])*m.magSf[f]*s;
 }
@@ -1023,6 +1060,45 @@ __global__ void kUCorrect(const int n, const double* HbyA, const double* rAU, co
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= n) return;
     for (int k = 0; k < 3; k++) U[3*c+k] = HbyA[3*c+k] - rAU[c]*gp[3*c+k];
+}
+
+//- fvConstraint limitMag: clamp a cell's |U| to max, as OpenFOAM's
+//  limitMag::constrainType does
+__global__ void kLimitMagCells
+(
+    const int n, const int* lim, const double maxU, double* U
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n || (lim && !lim[c])) return;
+    double* u = U + 3*c;
+    const double m2 = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+    const double mx2 = maxU*maxU;
+    if (m2 > mx2)
+    {
+        const double s = maxU/sqrt(m2);
+        u[0] *= s; u[1] *= s; u[2] *= s;
+    }
+}
+
+//- limitMag on the boundary, only for a constraint that covers every cell
+//  (OpenFOAM clamps boundaries for zone all); fixedValue patches keep theirs
+__global__ void kLimitMagB
+(
+    const DMesh m, const double maxU, double* Ub
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB || m.bUType[b] == GS_FIXED_VALUE) return;
+    if (m.limCell && !m.limCell[m.bCell[b]]) return;
+    double* u = Ub + 3*b;
+    const double m2 = u[0]*u[0] + u[1]*u[1] + u[2]*u[2];
+    const double mx2 = maxU*maxU;
+    if (m2 > mx2)
+    {
+        const double s = maxU/sqrt(m2);
+        u[0] *= s; u[1] *= s; u[2] *= s;
+    }
 }
 
 //- continuity errors: acc[0] += |sum phi|, acc[1] += sum phi (per cell)
@@ -1211,7 +1287,8 @@ __global__ void kGamma(const int n, const double* nut, const double sigma, const
 //  non-orthogonal correction (cellLimited gradient)
 __global__ void kSFaces
 (
-    const DMesh m, const double llK, const double* phi, const double* x,
+    const DMesh m, const double llK, const int upwind, const int lapMode,
+    const double lapLimit, const double* phi, const double* x,
     const double* g, const double* gam, SCoeffs sc
 )
 {
@@ -1221,27 +1298,36 @@ __global__ void kSFaces
     const double ph = phi[f];
     const double wf = m.w[f];
 
-    // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r
-    const double gradf = x[n] - x[o];
-    double gradcf = 0;
+    double wu;
+    if (upwind)
     {
-        const int cu = ph > 0 ? o : n;
-        for (int i = 0; i < 3; i++)
-        {
-            gradcf += (m.dO[3*f+i] - m.dN[3*f+i])*g[3*cu+i];
-        }
-    }
-    double r;
-    if (fabs(gradcf) >= 1000.0*fabs(gradf))
-    {
-        r = 2.0*1000.0*(gradcf >= 0 ? 1.0 : -1.0)*(gradf >= 0 ? 1.0 : -1.0) - 1.0;
+        // bounded Gauss upwind: the flux carries the upwind cell value
+        wu = ph >= 0 ? 1.0 : 0.0;
     }
     else
     {
-        r = 2.0*(gradcf/gradf) - 1.0;
+        // LimitedLinear: limiter max(min(2/k r, 1), 0), NVDTVD r
+        const double gradf = x[n] - x[o];
+        double gradcf = 0;
+        {
+            const int cu = ph > 0 ? o : n;
+            for (int i = 0; i < 3; i++)
+            {
+                gradcf += (m.dO[3*f+i] - m.dN[3*f+i])*g[3*cu+i];
+            }
+        }
+        double r;
+        if (fabs(gradcf) >= 1000.0*fabs(gradf))
+        {
+            r = 2.0*1000.0*(gradcf >= 0 ? 1.0 : -1.0)*(gradf >= 0 ? 1.0 : -1.0) - 1.0;
+        }
+        else
+        {
+            r = 2.0*(gradcf/gradf) - 1.0;
+        }
+        const double lim = fmax(fmin((2.0/fmax(llK, 1e-15))*r, 1.0), 0.0);
+        wu = lim*wf + (1.0 - lim)*(ph >= 0 ? 1.0 : 0.0);
     }
-    const double lim = fmax(fmin((2.0/fmax(llK, 1e-15))*r, 1.0), 0.0);
-    const double wu = lim*wf + (1.0 - lim)*(ph >= 0 ? 1.0 : 0.0);
 
     const double gf = wf*gam[o] + (1.0 - wf)*gam[n];
     const double gl = gf*m.magSf[f]*m.nodc[f];
@@ -1250,9 +1336,23 @@ __global__ void kSFaces
     sc.upper[f] = lower + ph;
 
     double cg = 0;
-    for (int i = 0; i < 3; i++)
+    if (lapMode)
     {
-        cg += m.corr[3*f+i]*(wf*g[3*o+i] + (1.0 - wf)*g[3*n+i]);
+        for (int i = 0; i < 3; i++)
+        {
+            cg += m.corr[3*f+i]*(wf*g[3*o+i] + (1.0 - wf)*g[3*n+i]);
+        }
+        if (lapMode == 2)
+        {
+            const double orth = m.nodc[f]*(x[n] - x[o]);
+            const double lim = fmin
+            (
+                lapLimit*fabs(orth)
+               /((1.0 - lapLimit)*fabs(cg) + 1e-15),
+                1.0
+            );
+            cg *= lim;
+        }
     }
     sc.e[f] = gf*m.magSf[f]*cg;
 }
@@ -1295,7 +1395,8 @@ __global__ void kSCells
 (
     const DMesh m, const gsControls ctl, const int mode, const double alpha,
     const double* phi, const double* phiB, const double* x,
-    const double* k, const double* eps, const double* Gk, SCoeffs sc
+    const double* k, const double* eps, const double* Gk,
+    const double* rC1, const double* rMagS, SCoeffs sc
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1336,9 +1437,18 @@ __global__ void kSCells
     const double kc = k[c], ec = eps[c];
     if (mode == 0)
     {
-        const double cc = ((2.0/3.0)*ctl.C1 - ctl.C3)*divU;
-        D0 += V*(fmax(cc, 0.0) + ctl.C2*ec/kc);
-        S += V*(ctl.C1*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
+        if (ctl.realizable)
+        {
+            // realizableKE: C1 magS eps - Sp(C2 eps/(k + sqrt(nu eps)))
+            D0 += V*ctl.C2*ec/(kc + sqrt(ctl.nu*ec));
+            S += V*rC1[c]*rMagS[c]*ec;
+        }
+        else
+        {
+            const double cc = ((2.0/3.0)*ctl.C1 - ctl.C3)*divU;
+            D0 += V*(fmax(cc, 0.0) + ctl.C2*ec/kc);
+            S += V*(ctl.C1*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
+        }
     }
     else
     {
@@ -1453,12 +1563,78 @@ __global__ void kCopy(const int n, const double* a, double* b)
     if (i < n) b[i] = a[i];
 }
 
-//- kEpsilon::boundEpsilon: eps = max(eps, Cmu k^2/(nutMaxCoeff nu))
+//- boundEpsilon: eps = max(eps, Cmu k^2/(nutMaxCoeff nu)); realizableKE
+//  uses 0.09 rather than its variable Cmu
 __global__ void kBoundEps(const int n, const gsControls ctl, const double* k, double* eps)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
-    eps[i] = fmax(eps[i], ctl.Cmu*k[i]*k[i]/(ctl.nutMaxCoeff*ctl.nu));
+    eps[i] = fmax(eps[i], ctl.boundCmu*k[i]*k[i]/(ctl.nutMaxCoeff*ctl.nu));
+}
+
+//- realizableKE: rCmu (Shih's variable Cmu), C1 = max(eta/(5 + eta), 0.43)
+//  and magS, from grad(U) and the current k and epsilon
+__global__ void kRealizable
+(
+    const DMesh m, const gsControls ctl, const double* G, const double* k,
+    const double* eps, double* cmu, double* c1, double* magS
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double* g = G + 9*c;
+
+    // dev(symm(grad(U))); G[3*i+j] = dU_j/dx_i
+    double S[9];
+    double tr = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            S[3*i+j] = 0.5*(g[3*i+j] + g[3*j+i]);
+            tr += i == j ? S[3*i+j] : 0.0;
+        }
+    }
+    for (int i = 0; i < 3; i++) S[3*i+i] -= tr/3.0;
+
+    double S2 = 0;
+    for (int q = 0; q < 9; q++) S2 += S[q]*S[q];
+    S2 *= 2.0;
+    const double ms = sqrt(fmax(S2, 0.0));
+
+    // (S&S) && S
+    double SS = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            double p = 0;
+            for (int l = 0; l < 3; l++) p += S[3*i+l]*S[3*l+j];
+            SS += p*S[3*i+j];
+        }
+    }
+    const double W = 2.0*sqrt(2.0)*SS/(ms*S2 + 1e-15);
+    double arg = sqrt(6.0)*W;
+    arg = fmin(fmax(arg, -1.0), 1.0);
+    const double phis = acos(arg)/3.0;
+    const double As = sqrt(6.0)*cos(phis);
+
+    double skew2 = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            const double sk = 0.5*(g[3*i+j] - g[3*j+i]);
+            skew2 += sk*sk;
+        }
+    }
+    const double Us = sqrt(S2/2.0 + skew2);
+    const double ec = fmax(eps[c], 1e-15);
+    cmu[c] = 1.0/(ctl.A0 + As*Us*k[c]/ec);
+
+    const double eta = ms*k[c]/ec;
+    c1[c] = fmax(eta/(5.0 + eta), 0.43);
+    magS[c] = ms;
 }
 
 //- boundEpsilon on the boundary: the assignment reaches the assignable
@@ -1474,7 +1650,7 @@ __global__ void kBoundEpsB
     if (b >= m.nB) return;
     const int t = m.bEpsType[b];
     if (t != GS_ZERO_GRADIENT && t != GS_INLET_OUTLET) return;
-    const double v = fmax(epsb[b], ctl.Cmu*kb[b]*kb[b]/(ctl.nutMaxCoeff*ctl.nu));
+    const double v = fmax(epsb[b], ctl.boundCmu*kb[b]*kb[b]/(ctl.nutMaxCoeff*ctl.nu));
     if (t == GS_INLET_OUTLET)
     {
         const double vf = phiB[b] < 0 ? 1.0 : 0.0;
@@ -1525,23 +1701,26 @@ __global__ void kBoundMin
 __global__ void kNutCells
 (
     const int n, const gsControls ctl, const double* k, const double* eps,
-    double* nut, double* nuC
+    const double* cmuCell, double* nut, double* nuC
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const double v = ctl.Cmu*k[i]*k[i]/eps[i];
+    const double cmu = ctl.realizable ? cmuCell[i] : ctl.Cmu;
+    const double v = cmu*k[i]*k[i]/eps[i];
     nut[i] = v;
     nuC[i] = ctl.nu + v;
 }
 
 //- correctNut, boundary: calculated faces Cmu k_b^2/eps_b, symmetry the
 //  cell value, nutkWallFunction nu (yPlus kappa/log(E yPlus) - 1) above
-//  yPlusLam (0 below)
+//  yPlusLam (0 below), nutAtmosphericBoundaryLayerWallFunction
+//  nu (yPlus kappa/log((y + z0)/z0) - 1) with the ABL's Cmu and kappa
 __global__ void kNutB
 (
-    const DMesh m, const gsControls ctl, const double* k, const double* kb,
-    const double* epsb, const double* nut, double* nutb, double* nuB
+    const DMesh m, const gsControls ctl, const double* U, const double* Ub,
+    const double* k, const double* kb, const double* epsb, const double* nut,
+    const double* cmuCell, double* nutb, double* nuB
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -1555,9 +1734,56 @@ __global__ void kNutB
         v = yPlus > ctl.wfYPlusLam
             ? ctl.nu*(yPlus*ctl.wfKappa/log(ctl.wfE*yPlus) - 1.0) : 0.0;
     }
+    else if (t == GS_ABL_WALL_FUNCTION)
+    {
+        // OpenFOAM's nutAtmosphericBoundaryLayerWallFunction::nut()
+        const double y = m.bY[b];
+        const double z0 = m.bZ0[b];
+        const double uStar = pow(ctl.ablCmu, 0.25)*sqrt(k[c]);
+        const double yPlus = uStar*y/ctl.nu;
+        const double Edash = (y + z0)/z0;
+        v = ctl.nu*(yPlus*ctl.ablKappa/log(fmax(Edash, 1.0 + 1e-4)) - 1.0);
+    }
+    else if (t == GS_SPALDING_WALL_FUNCTION)
+    {
+        // OpenFOAM's nutUSpaldingWallFunction::nut() and calcUTau()
+        const double rootVSmall = 1e-150;
+        const double y = m.bY[b];
+        double d2 = 0;
+        for (int j = 0; j < 3; j++)
+        {
+            const double d = U[3*c+j] - Ub[3*b+j];
+            d2 += d*d;
+        }
+        const double magUp = sqrt(d2);
+        const double magGradU = magUp*m.bDelta[b];
+        double ut = sqrt((nutb[b] + ctl.nu)*magGradU);
+        if (ut > rootVSmall)
+        {
+            int iter = 0;
+            double err = 1e300;
+            do
+            {
+                const double kUu = fmin(ctl.wfKappa*magUp/ut, 50.0);
+                const double fkUu = exp(kUu) - 1.0 - kUu*(1.0 + 0.5*kUu);
+                const double f =
+                    -ut*y/ctl.nu + magUp/ut
+                  + (1.0/ctl.wfE)*(fkUu - kUu*kUu*kUu/6.0);
+                const double df =
+                    y/ctl.nu + magUp/(ut*ut)
+                  + (1.0/ctl.wfE)*kUu*fkUu/ut;
+                const double utNew = ut + f/df;
+                err = fabs((ut - utNew)/ut);
+                ut = utNew;
+            }
+            while (ut > rootVSmall && err > 0.01 && ++iter < 10);
+        }
+        v = fmax(0.0, ut*ut/(magGradU + rootVSmall) - ctl.nu);
+    }
     else if (t == GS_FIXED_VALUE)
     {
-        v = ctl.Cmu*kb[b]*kb[b]/epsb[b];
+        const double cmu = ctl.realizable ? cmuCell[c] : ctl.Cmu;
+        v = cmu*kb[b]*kb[b]/epsb[b];
     }
     else
     {
@@ -1600,9 +1826,10 @@ struct gsSolverImpl
     // reductions
     double* acc;
 
-    // kEpsilon
+    // kEpsilon / realizableKE
     double *tk = nullptr, *teps, *tnut, *tkb, *tepsb, *tnutb, *tGk, *tgS;
     double *tGam, *tGamB, *tDiag, *tRowSum, *tB, *tTmp, *accS;
+    double *tCmu, *tC1, *tMagS;   // realizableKE
     SCoeffs sc;
     std::vector<double> accSHost;
     int prevSIters[2] = {1, 1};
@@ -1685,9 +1912,9 @@ struct gsSolverImpl
         {
             kLimitGradSca<<<blocks(m.nC), TPB>>>(m, gradLimit, x, xb, tgS);
         }
-        kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, phi, x, tgS, tGam, sc);
+        kSFaces<<<blocks(m.nF), TPB>>>(m, ctl.limitedLinearK, ctl.turbConvection, ctl.laplacianCorrected, ctl.laplacianLimit, phi, x, tgS, tGam, sc);
         kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, phiB, xb, tGamB, mode == 0, sc);
-        kSCells<<<blocks(m.nC), TPB>>>(m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, sc);
+        kSCells<<<blocks(m.nC), TPB>>>(m, ctl, mode, alpha, phi, phiB, x, tk, teps, tGk, tC1, tMagS, sc);
         kSFix<<<blocks(m.nC), TPB>>>(m, sc, fix, x, offC, tDiag, tRowSum, tB);
 
         // Jacobi sweeps to OpenFOAM's criterion, in batches (as for U)
@@ -1748,6 +1975,10 @@ struct gsSolverImpl
             kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, U, Ub, G);
         }
         kTurbProd<<<blocks(m.nC), TPB>>>(m, G, tnut, tGk);
+        if (ctl.realizable)
+        {
+            kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
+        }
 
         // epsilon wall functions: G and epsilon in the wall cells
         kWallFn<<<blocks(m.nC), TPB>>>(m, ctl, U, Ub, tk, tnutb, tGk, teps);
@@ -1777,8 +2008,12 @@ struct gsSolverImpl
         // correctNut
         kBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps);
         kBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl, phiB, tkb, tepsb);
-        kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tnut, u.nuC);
-        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, tk, tkb, tepsb, tnut, tnutb, u.nuB);
+        if (ctl.realizable)
+        {
+            kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
+        }
+        kNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl, tk, teps, tCmu, tnut, u.nuC);
+        kNutB<<<blocks(m.nB), TPB>>>(m, ctl, U, Ub, tk, tkb, tepsb, tnut, tCmu, tnutb, u.nuB);
     }
 };
 
@@ -1812,6 +2047,9 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
     m.bD = s.track(dcopy(h.bD, 3*size_t(m.nB)));
     m.bURef = s.track(dcopy(h.bURef, 3*size_t(m.nB)));
     m.porCell = h.porCell ? s.track(dcopy(h.porCell, m.nC)) : nullptr;
+    m.porD = h.porD ? s.track(dcopy(h.porD, 9*size_t(m.nC))) : nullptr;
+    m.porF = h.porF ? s.track(dcopy(h.porF, 9*size_t(m.nC))) : nullptr;
+    m.limCell = h.limCell ? s.track(dcopy(h.limCell, m.nC)) : nullptr;
     if (s.ctl.turbulence)
     {
         m.bKType = s.track(dcopy(h.bKType, m.nB));
@@ -1821,11 +2059,12 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
         m.bKRef = s.track(dcopy(h.bKRef, m.nB));
         m.bEpsRef = s.track(dcopy(h.bEpsRef, m.nB));
         m.bY = s.track(dcopy(h.bY, m.nB));
+        m.bZ0 = h.bZ0 ? s.track(dcopy(h.bZ0, m.nB)) : nullptr;
     }
     else
     {
         m.bKType = m.bEpsType = m.bNutType = m.wallCell = nullptr;
-        m.bKRef = m.bEpsRef = m.bY = nullptr;
+        m.bKRef = m.bEpsRef = m.bY = m.bZ0 = nullptr;
     }
 
     double tv = 0;
@@ -2011,6 +2250,9 @@ gsSolver gsCreate(const gsMesh* mesh, const gsControls* ctrl)
             s->tepsb = s->track(dalloc<double>(nB));
             s->tnutb = s->track(dalloc<double>(nB));
             s->tGk = s->track(dalloc<double>(nC));
+            s->tCmu = s->track(dalloc<double>(nC));
+            s->tC1 = s->track(dalloc<double>(nC));
+            s->tMagS = s->track(dalloc<double>(nC));
             s->tgS = s->track(dalloc<double>(3*nC));
             s->tGam = s->track(dalloc<double>(nC));
             s->tGamB = s->track(dalloc<double>(nB));
@@ -2106,7 +2348,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
             kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
         }
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
-        kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.u);
+        kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
@@ -2201,7 +2443,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
             if (useCorr)
             {
                 kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
-                kPCorr<<<blocks(m.nF), TPB>>>(m, s.u.rAU, s.gp, s.fcP);
+                kPCorr<<<blocks(m.nF), TPB>>>(m, ctl, s.u.rAU, s.gp, s.p, s.fcP);
             }
             kPCells<<<blocks(m.nC), TPB>>>
             (
@@ -2359,6 +2601,14 @@ int gsIterate(gsSolver sp, gsReport* rep)
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
         kUCorrect<<<blocks(m.nC), TPB>>>(m.nC, s.HbyA, s.u.rAU, s.gp, s.U);
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        if (ctl.limitMag)
+        {
+            kLimitMagCells<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, ctl.limitMagMax, s.U);
+            if (ctl.limitMagAll)
+            {
+                kLimitMagB<<<blocks(m.nB), TPB>>>(m, ctl.limitMagMax, s.Ub);
+            }
+        }
         s.sync();
         const auto t3 = clock::now();
 

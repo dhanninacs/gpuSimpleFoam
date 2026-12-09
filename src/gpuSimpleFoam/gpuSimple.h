@@ -19,10 +19,13 @@
   interpolate(nuEff) (Sf & interpolate(dev2(T(grad(U))))), Gauss linear
   corrected (or uncorrected) Laplacians, fvMatrix::relax, H/A, Rhie-Chow by
   flux(HbyA), the pressure equation with OpenFOAM's reference cell, the
-  explicit pressure relaxation, fixedValue / zeroGradient / inletOutlet /
-  symmetry conditions, a DarcyForchheimer porosityForce, and RAS kEpsilon
-  with bounded Gauss limitedLinear transport, the standard wall functions
-  (kqR, epsilon, nutk) and OpenFOAM's bounding.
+  explicit pressure relaxation, fixedValue / noSlip / zeroGradient / slip /
+  inletOutlet / symmetry conditions, one or more DarcyForchheimer
+  porosityForce models, a limitMag fvConstraint on U, and RAS kEpsilon or
+  realizableKE with bounded Gauss limitedLinear or upwind transport, the
+  standard wall functions (kqR, epsilon, nutk), nutUSpaldingWallFunction,
+  the atmospheric-boundary-layer nut wall function, and OpenFOAM's bounding.
+  Corrected, uncorrected and limited Laplacians are supported.
 \*---------------------------------------------------------------------------*/
 
 #ifndef gpuSimple_H
@@ -48,8 +51,12 @@ enum gsBc
     GS_INLET_OUTLET = 2,    /* refValue where phi < 0, else zero gradient */
     GS_SYMMETRY = 3,        /* vectors: tangential part of the cell value;
                                scalars: zero gradient */
-    GS_WALL_FUNCTION = 4    /* k: kqRWallFunction, epsilon:
+    GS_WALL_FUNCTION = 4,   /* k: kqRWallFunction, epsilon:
                                epsilonWallFunction, nut: nutkWallFunction */
+    GS_ABL_WALL_FUNCTION = 5, /* nut: nutAtmosphericBoundaryLayerWallFunction
+                                (rough wall, z0 per face) */
+    GS_SPALDING_WALL_FUNCTION = 6 /* nut: nutUSpaldingWallFunction (Spalding's
+                                     law of the wall, all y+) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -87,17 +94,28 @@ typedef struct
     const double* bD;             /* Cf - C[bCell], 3*nBoundaryFaces */
     const double* bURef;          /* U fixed/inlet value, 3*nBoundaryFaces */
 
-    const int* porCell;           /* nCells: 1 in the porous zone; NULL: none */
+    const int* porCell;           /* nCells: 1 in a porous zone; NULL: none */
+    const double* porD;           /* 9*nCells: D per cell, row-major; NULL: none */
+    const double* porF;           /* 9*nCells: F = f/2 per cell */
+
+    const int* limCell;           /* nCells: 1 where fvConstraint limitMag
+                                     applies; NULL: none */
 
     /* kEpsilon (gsControls.turbulence), else NULL */
     const int* bKType;            /* gsBc per boundary face, for k */
     const int* bEpsType;          /* for epsilon */
     const int* bNutType;          /* GS_FIXED_VALUE: calculated (Cmu k^2/eps),
                                      GS_ZERO_GRADIENT: the cell value,
-                                     GS_WALL_FUNCTION: nutkWallFunction */
+                                     GS_WALL_FUNCTION: nutkWallFunction,
+                                     GS_ABL_WALL_FUNCTION:
+                                     nutAtmosphericBoundaryLayerWallFunction,
+                                     GS_SPALDING_WALL_FUNCTION:
+                                     nutUSpaldingWallFunction */
     const double* bKRef;          /* k fixed/inlet value per boundary face */
     const double* bEpsRef;        /* epsilon fixed/inlet value */
     const double* bY;             /* near-wall distance (wall-function faces) */
+    const double* bZ0;            /* surface roughness z0 (ABL wall-function
+                                     faces) */
     const int* wallCell;          /* nCells: 1 where epsilon is set by the
                                      wall function */
 } gsMesh;
@@ -107,10 +125,13 @@ typedef struct
     double nu;
     double gradULimit;            /* cellLimited coefficient of grad(U); 0: none */
     int porosity;                 /* DarcyForchheimer on porCell */
-    double porD[9], porF[9];      /* global-frame D and F (F = f/2), row-major */
+    int limitMag;                 /* fvConstraint limitMag on U */
+    int limitMagAll;              /* the constraint covers every cell */
+    double limitMagMax;           /* limitMag maximum |U| */
     int convection;               /* gsConvection */
     int bounded;                  /* bounded Gauss ... */
-    int laplacianCorrected;       /* corrected (1) or uncorrected (0) */
+    int laplacianCorrected;       /* 0 uncorrected, 1 corrected, 2 limited */
+    double laplacianLimit;        /* limited coefficient (0..1) */
     int nNonOrthCorr;
 
     double alphaU;                /* equation relaxation of U (<= 0: none) */
@@ -131,13 +152,20 @@ typedef struct
     const char* pAmgxConfig;      /* NULL: the built-in configuration */
     int verbose;
 
-    /* kEpsilon */
-    int turbulence;               /* 0 laminar, 1 kEpsilon */
+    /* kEpsilon / realizableKE */
+    int turbulence;               /* 0 laminar, 1 turbulent */
+    int realizable;               /* 0: kEpsilon, 1: realizableKE */
     double Cmu, C1, C2, C3, sigmak, sigmaEps;
+    double A0;                    /* realizableKE */
+    double boundCmu;              /* boundEpsilon's Cmu (0.09 for realizableKE) */
     double kMin, nutMaxCoeff;
     double wfCmu, wfKappa, wfE, wfYPlusLam;   /* nutkWallFunction */
+    double ablCmu, ablKappa;                  /* ABL wall function (from
+                                                 atmosphericBoundaryLayer) */
     double gradKLimit, gradEpsLimit;          /* cellLimited k; 0: none */
-    double limitedLinearK;                    /* div(phi,k|epsilon) */
+    double limitedLinearK;                    /* div(phi,k|epsilon) coefficient */
+    int turbConvection;                       /* 0: bounded limitedLinear,
+                                                 1: bounded upwind */
     double alphaK, alphaEps;
     double kTolerance, kRelTol, epsTolerance, epsRelTol;
     int kMaxIter, epsMaxIter;
