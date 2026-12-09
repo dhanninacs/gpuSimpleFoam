@@ -1844,6 +1844,10 @@ struct gsSolverImpl
     AMGX_config_handle pCfg = nullptr;
     AMGX_solver_handle pSlv = nullptr;
     int sinceSetup = 0;
+    //- Adaptive setup: iterations of the last pass, and of the first pass after
+    //  the last full setup
+    int lastPassIters = 0;
+    int refPassIters = 0;
     bool uploaded;
 
     std::vector<void*> allocs;
@@ -2510,6 +2514,26 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 fresh = true;
                 rep->pSetups++;
             }
+            else if
+            (
+                ctl.pAdaptive
+             && s.refPassIters > 0
+             && s.lastPassIters > ctl.pAdaptFactor*s.refPassIters
+            )
+            {
+                // The hierarchy has gone stale: the last pass took several
+                // times the iterations it took right after the last full
+                // setup. Rebuild now instead of waiting for the interval.
+                GS_AMGX(AMGX_solver_setup(s.pSlv, s.A));
+                s.sinceSetup = 0;
+                fresh = true;
+                rep->pSetups++;
+                std::fprintf
+                (
+                    stderr, "AmgX: adaptive setup (%d iterations, %d after the last setup)\n",
+                    s.lastPassIters, s.refPassIters
+                );
+            }
             else if (ctl.pResetup)
             {
                 GS_AMGX(AMGX_solver_resetup(s.pSlv, s.A));
@@ -2532,6 +2556,11 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 AMGX_SOLVE_STATUS status = AMGX_SOLVE_FAILED;
                 AMGX_solver_get_status(s.pSlv, &status);
                 its += n;
+                s.lastPassIters = n;
+                if (fresh)
+                {
+                    s.refPassIters = n;
+                }
                 GS_AMGX(AMGX_vector_download(s.vx, s.p));
                 const double rNew = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
                 if (debug)

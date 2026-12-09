@@ -149,6 +149,8 @@ typedef struct
     int pMaxIter;
     int pSetupInterval;           /* full AMG setup every n solves */
     int pResetup;                 /* between full setups: resetup (1) or keep the lagged hierarchy (0) */
+    int pAdaptive;                /* rebuild early when a pass needs many more iterations */
+    double pAdaptFactor;          /* adaptive trigger: last iterations > factor * post-setup */
     const char* pAmgxConfig;      /* NULL: the built-in configuration */
     int verbose;
 

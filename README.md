@@ -77,6 +77,14 @@ gpuSimpleFoam
 It reads the usual `fvSchemes`, `fvSolution` (`SIMPLE`, `relaxationFactors`,
 `residualControl`), `momentumTransport`, `physicalProperties` and `fvModels`.
 
+The pressure solve keeps one AmgX hierarchy between iterations. In the `p`
+solver dictionary, `amgxSetupInterval` (default 20) rebuilds it every n solves
+and `amgxResetup` refreshes it in between. `amgxAdaptiveSetup yes` (with
+`amgxAdaptFactor`, default 3) rebuilds it early when a pass needs more than
+that factor times the iterations it took right after the last setup: no single
+fixed interval was best on both the 185k-cell and the 69k-cell Eddy3D cases,
+but staleness is measurable per solve.
+
 `tutorials/windAroundBuildingsPorous` is a ready-to-run example: OpenFOAM's
 `windAroundBuildings` with a porous vegetation zone, 185k cells and kEpsilon. Run `./Allrun` there.
 

@@ -670,6 +670,8 @@ int main(int argc, char *argv[])
         ctl.pMaxIter = sp.lookupOrDefault<label>("maxIter", 1000);
         ctl.pSetupInterval = sp.lookupOrDefault<label>("amgxSetupInterval", 20);
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
+        ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
+        ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
         if (ctl.turbulence)
         {
             const dictionary& sk = mesh.solution().solverDict("k");
