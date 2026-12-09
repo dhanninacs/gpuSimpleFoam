@@ -59,6 +59,7 @@ Description
 #include "nutWallFunctionFvPatchScalarField.H"
 #include "nutkRoughWallFunctionFvPatchScalarField.H"
 #include "atmosphericBoundaryLayer.H"
+#include "Residuals.H"
 #include <cstring>
 
 #include "gpuSimple.h"
@@ -1118,6 +1119,41 @@ int main(int argc, char *argv[])
             FatalErrorInFunction << gsLastError() << exit(FatalError);
         }
 
+        // OpenFOAM's per-time-step store, which the `residuals` function
+        // object reads; the GPU solves bypass the fvMatrix that fills it
+        Residuals<vector>::append
+        (
+            mesh,
+            SolverPerformance<vector>
+            (
+                "GPUJacobi", "U",
+                vector(rep.UInitial[0], rep.UInitial[1], rep.UInitial[2]),
+                vector(rep.UFinal[0], rep.UFinal[1], rep.UFinal[2]),
+                Vector<label>(rep.UIters[0], rep.UIters[1], rep.UIters[2])
+            )
+        );
+        Residuals<scalar>::append
+        (
+            mesh,
+            SolverPerformance<scalar>("AmgX", "p", rep.pInitial, rep.pFinal, rep.pIters)
+        );
+        if (ctl.turbulence)
+        {
+            Residuals<scalar>::append
+            (
+                mesh,
+                SolverPerformance<scalar>
+                (
+                    "GPUJacobi", "epsilon", rep.epsInitial, rep.epsFinal, rep.epsIters
+                )
+            );
+            Residuals<scalar>::append
+            (
+                mesh,
+                SolverPerformance<scalar>("GPUJacobi", "k", rep.kInitial, rep.kFinal, rep.kIters)
+            );
+        }
+
         for (int k = 0; k < 3; k++)
         {
             Info<< "GPUJacobi:  Solving for " << cmpt[k]
@@ -1163,22 +1199,38 @@ int main(int argc, char *argv[])
             << "  ClockTime = " << runTime.elapsedClockTime() << " s"
             << "  LoopTime = " << wall << " s" << nl << endl;
 
+        // Time::run() executes the function objects at the top of the next
+        // pass, on the host fields: bring them back whenever there are any.
+        // The last iteration is written before that final execute, so
+        // `writeControl writeTime` objects see it as a write time.
+        const bool last = converged || !runTime.running();
+        if (last || runTime.writeTime() || !runTime.functionObjects().empty())
+        {
+            unpack();
+        }
         if (converged)
         {
             Info<< "SIMPLE solution converged in " << iter << " iterations"
                 << nl << endl;
-            unpack();
-            runTime.writeNow();
-            break;
         }
-        if (runTime.writeTime())
+        if (last)
         {
-            unpack();
+            runTime.writeNow();
+        }
+        else if (runTime.writeTime())
+        {
             runTime.write();
+        }
+        if (converged)
+        {
+            // the break skips the run() that would execute and end them
+            runTime.functionObjects().execute();
+            runTime.functionObjects().end();
+            break;
         }
     }
 
-    if (!converged)
+    if (iter == 0)
     {
         unpack();
         runTime.writeNow();
