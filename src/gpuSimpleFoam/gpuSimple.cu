@@ -487,7 +487,7 @@ __global__ void kUFaces
             const double lim = fmin
             (
                 ctl.laplacianLimit*sqrt(magOrth)
-               /((1.0 - ctl.laplacianLimit)*sqrt(magCorr) + 1e-15),
+               /((1.0 - ctl.laplacianLimit)*sqrt(magCorr) + 2.220446049250313e-16),
                 1.0
             );
             for (int j = 0; j < 3; j++) cj[j] *= lim;
@@ -961,7 +961,7 @@ __global__ void kPCorr
         const double lim = fmin
         (
             ctl.laplacianLimit*fabs(orth)
-           /((1.0 - ctl.laplacianLimit)*fabs(s) + 1e-15),
+           /((1.0 - ctl.laplacianLimit)*fabs(s) + 2.220446049250313e-16),
             1.0
         );
         s *= lim;
@@ -1348,7 +1348,7 @@ __global__ void kSFaces
             const double lim = fmin
             (
                 lapLimit*fabs(orth)
-               /((1.0 - lapLimit)*fabs(cg) + 1e-15),
+               /((1.0 - lapLimit)*fabs(cg) + 2.220446049250313e-16),
                 1.0
             );
             cg *= lim;
@@ -1613,7 +1613,7 @@ __global__ void kRealizable
             SS += p*S[3*i+j];
         }
     }
-    const double W = 2.0*sqrt(2.0)*SS/(ms*S2 + 1e-15);
+    const double W = 2.0*sqrt(2.0)*SS/(ms*S2 + 2.220446049250313e-16);
     double arg = sqrt(6.0)*W;
     arg = fmin(fmax(arg, -1.0), 1.0);
     const double phis = acos(arg)/3.0;
@@ -1747,7 +1747,7 @@ __global__ void kNutB
     else if (t == GS_SPALDING_WALL_FUNCTION)
     {
         // OpenFOAM's nutUSpaldingWallFunction::nut() and calcUTau()
-        const double rootVSmall = 1e-150;
+        const double rootVSmall = 1.4916681462400413e-154;
         const double y = m.bY[b];
         double d2 = 0;
         for (int j = 0; j < 3; j++)
@@ -2426,7 +2426,15 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 s.prevUIters[k] = accepted[k];
             }
         }
+        if (ctl.limitMag)
+        {
+            kLimitMagCells<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, ctl.limitMagMax, s.U);
+        }
         kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        if (ctl.limitMag && ctl.limitMagAll)
+        {
+            kLimitMagB<<<blocks(m.nB), TPB>>>(m, ctl.limitMagMax, s.Ub);
+        }
         s.sync();
         const auto t1 = clock::now();
 
