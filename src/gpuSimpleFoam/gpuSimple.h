@@ -160,6 +160,8 @@ typedef struct
     int pAdaptive;                /* rebuild early when a pass needs many more iterations */
     double pAdaptFactor;          /* adaptive trigger: last iterations > factor * post-setup */
     const char* pAmgxConfig;      /* NULL: the built-in configuration */
+    int pGpuAmg;                  /* 1: p with gsAmg (aggregation AMG, FP32
+                                     V-cycle in FP64 CG) instead of AmgX */
     int verbose;
 
     /* kEpsilon / realizableKE */

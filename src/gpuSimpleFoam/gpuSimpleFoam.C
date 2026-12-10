@@ -754,6 +754,7 @@ int main(int argc, char *argv[])
         ctl.pResetup = sp.lookupOrDefault<Switch>("amgxResetup", false);
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
+        ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", false);
         if (ctl.turbulence)
         {
             const dictionary& sk = mesh.solution().solverDict("k");
@@ -788,8 +789,13 @@ int main(int argc, char *argv[])
         notice
         (
             "approximated",
-            "p: the case names " + solverText(sp) + "; gpuSimpleFoam solves p with AmgX "
-          + (pConfig.empty() ? string("PCG and classical AMG (L1-Jacobi smoothing)") : string("and the case's amgxConfig"))
+            "p: the case names " + solverText(sp) + "; gpuSimpleFoam solves p with "
+          + (
+                ctl.pGpuAmg
+              ? string("gpuAMG (aggregation AMG, single-precision V-cycle, double-precision CG)")
+              : string("AmgX ")
+              + (pConfig.empty() ? string("PCG and classical AMG (L1-Jacobi smoothing)") : string("and the case's amgxConfig"))
+            )
           + " to the case's tolerance, relTol and maxIter"
         );
         wordList fields({"U"});
@@ -1207,6 +1213,7 @@ int main(int argc, char *argv[])
     Info<< "\nStarting time loop\n" << endl;
     const char* cmpt[3] = {"Ux", "Uy", "Uz"};
     label iter = 0;
+    const word pSolverName(ctl.pGpuAmg ? "gpuAMG" : "AmgX");
     bool converged = false;
     const auto tStart = std::chrono::steady_clock::now();
 
@@ -1238,7 +1245,7 @@ int main(int argc, char *argv[])
         Residuals<scalar>::append
         (
             mesh,
-            SolverPerformance<scalar>("AmgX", "p", rep.pInitial, rep.pFinal, rep.pIters)
+            SolverPerformance<scalar>(pSolverName, "p", rep.pInitial, rep.pFinal, rep.pIters)
         );
         if (ctl.turbulence)
         {
@@ -1264,7 +1271,7 @@ int main(int argc, char *argv[])
                 << ", Final residual = " << rep.UFinal[k]
                 << ", No Iterations " << rep.UIters[k] << endl;
         }
-        Info<< "AmgX:  Solving for p, Initial residual = " << rep.pInitial
+        Info<< pSolverName << ":  Solving for p, Initial residual = " << rep.pInitial
             << ", Final residual = " << rep.pFinal
             << ", No Iterations " << rep.pIters << endl;
         if (ctl.turbulence)
@@ -1279,7 +1286,7 @@ int main(int argc, char *argv[])
         Info<< "time step continuity errors : sum local = " << rep.contLocal
             << ", global = " << rep.contGlobal << endl;
         Info<< "gpuSimple timing: momentum " << rep.tMomentum
-            << " s, pressure " << rep.tPressure << " s (AmgX " << rep.tPSolve
+            << " s, pressure " << rep.tPressure << " s (" << pSolverName << " " << rep.tPSolve
             << " s, setup " << rep.tPSetup << " s, full setups " << rep.pSetups << "), correct " << rep.tCorrect << " s"
             << (ctl.turbulence ? ", turbulence " : "");
         if (ctl.turbulence) Info<< rep.tTurbulence << " s";

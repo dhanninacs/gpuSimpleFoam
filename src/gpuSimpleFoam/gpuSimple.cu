@@ -20,6 +20,7 @@
 \*---------------------------------------------------------------------------*/
 
 #include "gpuSimple.h"
+#include "gsAmg.cuh"
 
 #include <amgx_c.h>
 #include <cuda_runtime.h>
@@ -1867,6 +1868,12 @@ struct gsSolverImpl
     std::vector<double> accSHost;
     int prevSIters[2] = {1, 1};
 
+    //- gsAmg (pGpuAmg): the hierarchy is built once and its values
+    //  refreshed for every solve
+    gsamg::Solver* amg = nullptr;
+    //- normFactor of the last residual()
+    double lastNf = 0;
+
     // AmgX
     AMGX_config_handle rsrcCfg;
     AMGX_resources_handle rsrc;
@@ -1928,6 +1935,7 @@ struct gsSolverImpl
         kResidual<<<blocks(m.nC), TPB>>>(m, diag, upper, lower, x, stride, k, b, xRef, acc);
         double r, nf;
         readAcc(r, nf);
+        lastNf = nf + 1e-20;
         return r/(nf + 1e-20);
     }
 
@@ -2504,7 +2512,41 @@ int gsIterate(gsSolver sp, gsReport* rep)
                 rep->pInitial = r0;
             }
             const auto ts = clock::now();
+            const double target = std::max(ctl.pTolerance, ctl.pRelTol*r0);
+            double r = r0;
+            int its = 0;
 
+            if (ctl.pGpuAmg)
+            {
+                if (!s.amg)
+                {
+                    s.amg = new gsamg::Solver();
+                    s.amg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, s.vals);
+                    rep->pSetups++;
+                }
+                else
+                {
+                    s.amg->refresh();
+                }
+                tSetup += sec(ts, clock::now());
+                // gsAmg stops on the L1 norm of b - A x; OpenFOAM's residual
+                // divides it by a normFactor that moves with p, so each pass
+                // re-checks with OpenFOAM's own and continues if needed
+                for (int pass = 0; pass < 5 && r > target && its < ctl.pMaxIter; pass++)
+                {
+                    const gsamg::Result res =
+                        s.amg->solve(s.pB, s.p, target*s.lastNf, ctl.pMaxIter - its);
+                    its += res.iters;
+                    if (!res.finite)
+                    {
+                        throw std::string("the pressure solve diverged (non-finite residual)");
+                    }
+                    r = s.residual(s.pDiagFull, s.gP, s.gP, s.p, 1, 0, s.pB);
+                    if (!res.converged) break;
+                }
+            }
+            else
+            {
             if (!s.uploaded)
             {
                 GS_AMGX(AMGX_matrix_upload_all(s.A, m.nC, s.nnz, 1, 1, s.rowPtr, s.colIdx, s.vals, nullptr));
@@ -2523,11 +2565,8 @@ int gsIterate(gsSolver sp, gsReport* rep)
             // residual meets the target.  The hierarchy is reused (resetup)
             // between full setups; a pass that does not reduce the residual
             // restores p and rebuilds the hierarchy.
-            const double target = std::max(ctl.pTolerance, ctl.pRelTol*r0);
             const int passMaxIter = 100;
             const size_t pBytes = size_t(m.nC)*sizeof(double);
-            double r = r0;
-            int its = 0;
             bool fresh = false;
             if (!s.pSlv)
             {
@@ -2638,6 +2677,7 @@ int gsIterate(gsSolver sp, gsReport* rep)
                     throw std::string("the pressure solve diverged (non-finite residual)");
                 }
             }
+            } // AmgX
             tSolve += sec(ts, clock::now());
             if (corr == ctl.nNonOrthCorr)
             {
@@ -2795,6 +2835,7 @@ int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut)
 void gsDestroy(gsSolver s)
 {
     if (!s) return;
+    delete s->amg;
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);
     if (s->pCfg) AMGX_config_destroy(s->pCfg);
     if (s->vx) AMGX_vector_destroy(s->vx);

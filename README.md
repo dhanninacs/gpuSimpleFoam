@@ -70,7 +70,8 @@ Where gpuSimpleFoam does something other than what the case asks, it prints one 
 These are the lines it can print:
 
 - `[approximated]` **linear solvers**, on every run: p is solved with AmgX (PCG and classical AMG
-  with L1-Jacobi smoothing, or the case's `amgxConfig`), and U, k and epsilon with Jacobi sweeps,
+  with L1-Jacobi smoothing, or the case's `amgxConfig`), or with gpuAMG when the `p` dictionary
+  has `gpuAMG yes;`, and U, k and epsilon with Jacobi sweeps,
   whatever `solver`, `smoother` or `preconditioner` the case names. The case's `tolerance`,
   `relTol` and `maxIter` apply, and the residuals are OpenFOAM's normalised ones.
 - `[ignored]` `SIMPLE.nCorrectors` other than 1: one pressure corrector per outer iteration.
@@ -119,6 +120,42 @@ and `amgxResetup` refreshes it in between. `amgxAdaptiveSetup yes` (with
 that factor times the iterations it took right after the last setup: no single
 fixed interval was best on both the 185k-cell and the 69k-cell Eddy3D cases,
 but staleness is measurable per solve.
+
+### gpuAMG: the built-in pressure solver (experimental)
+
+`gpuAMG yes;` in the `p` solver dictionary solves p with gpuSimpleFoam's own solver
+(`src/gpuSimpleFoam/gsAmg.cuh`) instead of AmgX. The `amgx*` keywords are then not used.
+
+- **Method:** aggregation AMG (two pairwise matchings per level, aggregates of about four
+  cells) as the preconditioner of a conjugate-gradient solve. The V-cycle runs in single
+  precision, with weighted Jacobi smoothing, an energy-optimal scaling of each coarse
+  correction, and an exact inverse on the coarsest level. The CG iteration, its residual and
+  the convergence test are in double precision.
+- **Setup:** the aggregates are built once. Every later solve recomputes only the coarse
+  values from the current matrix, which takes about 1 ms at 1M cells.
+- **On the GPU:** one CG iteration is a CUDA graph, and the host reads the residual every
+  four iterations.
+- **Stopping:** each solve stops on the case's `tolerance` and `relTol`, checked with
+  OpenFOAM's normalised residual.
+
+Against AmgX's default configuration on an RTX 4000 Ada (its double precision runs at 1/64
+of single), 200 SIMPLE iterations at production tolerances (p `relTol 0.1`) gave:
+
+| Case | Pressure-solve time, AmgX | gpuAMG | Whole run, AmgX | gpuAMG |
+| --- | ---: | ---: | ---: | ---: |
+| Lid-driven cavity, 262k cells | 3.1 s | **1.2 s** | 6.8 s | **4.7 s** |
+| Lid-driven cavity, 1M cells | 7.9 s | **6.5 s** | 18.1 s | **17.2 s** |
+| kEpsilon duct, 625k cells | 6.0 s | **2.9 s** | 16.4 s | **12.4 s** |
+| `windAroundBuildingsPorous`, 185k cells, 3000 iterations | 34.6 s | **9.1 s** | 60.6 s | **34.8 s** |
+
+The cavity and duct fields agree with the AmgX runs to about 1e-6 of their range. The wind case
+never converges, so its fields wander. Two AmgX runs with different setup intervals differ as
+much (20% in U after 3000 iterations) as AmgX and gpuAMG do, and all three runs have the same
+residual plateau.
+
+`tests/amg/amgBench.cu` compares the two solvers on Poisson matrices: uniform, graded, and
+closed with a reference cell. gpuAMG takes more iterations than AmgX's classical AMG, but each
+one is much cheaper. It is ahead up to about 1M cells and level at 1M cells on a graded mesh.
 
 `functions { ... }` in `controlDict` (or `system/functions`) run during the solve, as in `foamRun`:
 - the GPU residuals of U, p, k and epsilon are registered, so the `residuals` function object writes numbers rather than `N/A`;
