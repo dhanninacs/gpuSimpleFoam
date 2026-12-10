@@ -68,16 +68,23 @@ inline int nb(const long long n)
 //- Settings
 struct Options
 {
-    int sweeps = 2;            //!< Jacobi sweeps before and after the coarse correction
+    int sweeps = 1;            //!< Jacobi sweeps before and after the coarse correction
     float omega = 0.8f;        //!< Jacobi weight
     int coarseMax = 64;        //!< stop coarsening at or below this many rows
     int denseMax = 512;        //!< a coarsest level up to this size is inverted exactly
     int coarseSweeps = 20;     //!< otherwise: Jacobi sweeps on the coarsest level
     int maxLevels = 25;
+    int deepFrom = 2;          //!< from this level on, coarsen with deepPasses pairwise passes
+    int deepPasses = 3;        //!< (aggregates of about 8): the small levels cost launches, not data
     int matchRounds = 6;       //!< handshake rounds per pairwise pass
     double matchBeta = 0.5;    //!< candidates: coupled at least this fraction of the strongest
-    int batch = 4;             //!< CG iterations per graph launch batch
-    bool adaptive = true;      //!< scale each coarse correction by its energy-optimal factor
+    int batch = 2;             //!< CG iterations between residual checks
+    bool kcycle = true;        //!< K-cycle: two flexible-CG steps for each coarse solve
+    int kcycleLevels = -1;     //!< ... on coarse levels 1..kcycleLevels only (each is
+                               //!< visited twice per parent visit, so deep ones multiply);
+                               //!< -1: 2 from kcycleLarge rows, else 1
+    int kcycleLarge = 400000;
+    bool adaptive = true;      //!< (V-cycle) scale each coarse correction by its energy-optimal factor
     float coarseScale = 1.0f;  //!< otherwise: fixed over-correction of the coarse correction
 };
 
@@ -295,37 +302,106 @@ __global__ void kGalerkin(const int nnz, const double* fine, const int* map, dou
     atomicAdd(&coarse[map[k]], fine[k]);
 }
 
-__global__ void kToFloat
+// SELL-32: rows in slices of 32, each slice padded to its longest row and
+// stored column-major, so the 32 threads of a warp read consecutive words.
+// ss[s] is slice s's first entry (ss[s+1] - ss[s] = 32 x its width); padding
+// entries have value 0 and a valid column. The kernels below take the SELL
+// arrays in place of CSR's (rowPtr -> ss).
+#define GSAMG_ROW(i, ss, body)                                                 \
+    {                                                                          \
+        const int s_ = (i) >> 5;                                               \
+        const int b_ = ss[s_] + ((i) & 31);                                    \
+        const int w_ = (ss[s_ + 1] - ss[s_]) >> 5;                             \
+        for (int j_ = 0; j_ < w_; j_++)                                        \
+        {                                                                      \
+            const int k = b_ + 32*j_;                                          \
+            body                                                               \
+        }                                                                      \
+    }
+
+//- cnt[s+1] = 32 x the longest row of slice s
+__global__ void kSliceW(const int n, const int* rowPtr, int* cnt)
+{
+    const int s = blockIdx.x*blockDim.x + threadIdx.x;
+    const int nS = (n + 31)/32;
+    if (s >= nS) return;
+    int w = 0;
+    for (int i = 32*s; i < min(32*s + 32, n); i++) w = max(w, rowPtr[i+1] - rowPtr[i]);
+    cnt[s + 1] = 32*w;
+}
+
+//- SELL columns (padding: the row itself) and the CSR -> SELL entry map
+__global__ void kSellFill
 (
-    const int n, const int* rowPtr, const double* vd, const int* dpos,
-    const float omega, float* vf, float* wdinv
+    const int n, const int* rowPtr, const int* col, const int* ss, int* sc, int* sm
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
-    for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) vf[k] = float(vd[k]);
+    const int s = i >> 5;
+    const int b = ss[s] + (i & 31);
+    const int w = (ss[s + 1] - ss[s]) >> 5;
+    const int len = rowPtr[i+1] - rowPtr[i];
+    for (int j = 0; j < w; j++)
+    {
+        if (j < len)
+        {
+            sc[b + 32*j] = col[rowPtr[i] + j];
+            sm[rowPtr[i] + j] = b + 32*j;
+        }
+        else
+        {
+            sc[b + 32*j] = i;
+        }
+    }
+}
+
+//- Float SELL values (and, for level 0, double ones) and the weighted
+//  inverse diagonal from the CSR double values
+__global__ void kToFloat
+(
+    const int n, const int* rowPtr, const double* vd, const int* dpos,
+    const float omega, const int* sm, float* vf, double* vds, float* wdinv
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    for (int k = rowPtr[i]; k < rowPtr[i+1]; k++)
+    {
+        vf[sm[k]] = float(vd[k]);
+        if (vds) vds[sm[k]] = vd[k];
+    }
     const double d = dpos[i] >= 0 ? vd[dpos[i]] : 0.0;
     wdinv[i] = d != 0 ? float(omega/d) : 0.0f;
 }
 
-//- x = wdinv*b (a Jacobi sweep from zero)
-__global__ void kJac0(const int n, const float* wdinv, const float* b, float* x)
-{
-    const int i = blockIdx.x*blockDim.x + threadIdx.x;
-    if (i < n) x[i] = wdinv[i]*b[i];
-}
-
-//- y = x + wdinv*(b - A x)
-__global__ void kJac
+//- x = wdinv*b (a Jacobi sweep from zero); also z[0..nz) = 0 (nz <= n: the
+//  next level's right-hand side, which the restriction accumulates into)
+__global__ void kJac0
 (
-    const int n, const int* rowPtr, const int* col, const float* v,
-    const float* wdinv, const float* b, const float* x, float* y
+    const int n, const float* wdinv, const float* b, float* x,
+    float* z, const int nz
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < n) x[i] = wdinv[i]*b[i];
+    if (i < nz) z[i] = 0;
+}
+
+//- y = x + wdinv*(b - A x); also zs[0..nzs) = 0 (the level's scalar slots,
+//  whose readers have all finished by the time a post-smoothing sweep runs)
+__global__ void kJac
+(
+    const int n, const int* rowPtr, const int* col, const float* v,
+    const float* wdinv, const float* b, const float* x, float* y,
+    double* zs = nullptr, const int nzs = 0
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i < nzs) zs[i] = 0;
     if (i >= n) return;
     float s = b[i];
-    for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) s -= v[k]*x[col[k]];
+    GSAMG_ROW(i, rowPtr, s -= v[k]*x[col[k]];)
     y[i] = x[i] + wdinv[i]*s;
 }
 
@@ -339,7 +415,7 @@ __global__ void kResRestrict
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     float s = b[i];
-    for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) s -= v[k]*x[col[k]];
+    GSAMG_ROW(i, rowPtr, s -= v[k]*x[col[k]];)
     atomicAdd(&bc[agg[i]], s);
 }
 
@@ -386,7 +462,7 @@ __global__ void kCoarseDots
     if (i < n)
     {
         float s = 0;
-        for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) s += v[k]*x[col[k]];
+        GSAMG_ROW(i, rowPtr, s += v[k]*x[col[k]];)
         bx = double(b[i])*x[i];
         xAx = double(x[i])*s;
     }
@@ -406,6 +482,76 @@ __global__ void kProlongA(const int n, const int* agg, const float* xc, const do
     x[i] += float(a)*xc[agg[i]];
 }
 
+// K-cycle (Notay): the coarse problem A e = b is solved by two steps of
+// flexible CG preconditioned by the next level's cycle, e0 = 0; ks = level
+// scalars: 0 d1.b, 1 d1.q1, 2 z2.q1, 3 z2.r1, 4 z2.(A z2)
+
+//- d = z1 (= x), q = A d; ks[0] += d.b, ks[1] += d.q
+__global__ void kK1
+(
+    const int n, const int* rowPtr, const int* col, const float* v,
+    const float* b, const float* x, float* d, float* q, double* ks
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double db = 0, dq = 0;
+    if (i < n)
+    {
+        float s = 0;
+        GSAMG_ROW(i, rowPtr, s += v[k]*x[col[k]];)
+        d[i] = x[i];
+        q[i] = s;
+        db = double(x[i])*b[i];
+        dq = double(x[i])*s;
+    }
+    blockAdd(db, &ks[0]);
+    blockAdd(dq, &ks[1]);
+}
+
+//- alpha1 = ks0/ks1: e = alpha1 d, b -= alpha1 q (b becomes r1)
+__global__ void kK2(const int n, const float* d, const float* q, float* e, float* b, const double* ks)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float a = ks[1] != 0 ? float(ks[0]/ks[1]) : 0.0f;
+    e[i] = a*d[i];
+    b[i] -= a*q[i];
+}
+
+//- z2 = x: ks[2] += z2.q1, ks[3] += z2.r1, ks[4] += z2.(A z2)
+__global__ void kK3
+(
+    const int n, const int* rowPtr, const int* col, const float* v,
+    const float* x, const float* q, const float* r, double* ks
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    double a = 0, b2 = 0, c = 0;
+    if (i < n)
+    {
+        float s = 0;
+        GSAMG_ROW(i, rowPtr, s += v[k]*x[col[k]];)
+        a = double(x[i])*q[i];
+        b2 = double(x[i])*r[i];
+        c = double(x[i])*s;
+    }
+    blockAdd(a, &ks[2]);
+    blockAdd(b2, &ks[3]);
+    blockAdd(c, &ks[4]);
+}
+
+//- beta = ks2/ks1, d2 = z2 - beta d1, alpha2 = ks3/(ks4 - beta ks2)
+//  (d2.A d2 with A symmetric): x = e + alpha2 d2
+__global__ void kK4(const int n, const float* d, const float* e, float* x, const double* ks)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const double beta = ks[1] != 0 ? ks[2]/ks[1] : 0.0;
+    const double den = ks[4] - beta*ks[2];
+    const float a2 = den != 0 ? float(ks[3]/den) : 0.0f;
+    x[i] = e[i] + a2*(x[i] - float(beta)*d[i]);
+}
+
 //- r = b - A x, f = float(r), sc[3] += |r|
 __global__ void kCgRes
 (
@@ -418,7 +564,7 @@ __global__ void kCgRes
     if (i < n)
     {
         double s = b[i];
-        for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) s -= v[k]*x[col[k]];
+        GSAMG_ROW(i, rowPtr, s -= v[k]*x[col[k]];)
         r[i] = s;
         f[i] = float(s);
         a = fabs(s);
@@ -426,11 +572,11 @@ __global__ void kCgRes
     blockAdd(a, &sc[3]);
 }
 
-//- z = double(zf); sc[slot] += r.z; sc[5] += rOld.z (if rOld); if (setP) p = z
+//- z = zf: sc[slot] += r.z; sc[5] += Ap.z (if Ap); if (setP) p = z
 __global__ void kCgZ
 (
-    const int n, const float* zf, const double* r, const double* rOld,
-    double* z, double* p, const int setP, double* sc, const int slot
+    const int n, const float* zf, const double* r, const double* Ap,
+    double* p, const int setP, double* sc, const int slot
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -438,13 +584,12 @@ __global__ void kCgZ
     if (i < n)
     {
         const double zi = zf[i];
-        z[i] = zi;
         if (setP) p[i] = zi;
         a = r[i]*zi;
-        if (rOld) o = rOld[i]*zi;
+        if (Ap) o = Ap[i]*zi;
     }
     blockAdd(a, &sc[slot]);
-    if (rOld) blockAdd(o, &sc[5]);
+    if (Ap) blockAdd(o, &sc[5]);
 }
 
 //- Ap = A p; sc[1] += p.Ap
@@ -459,7 +604,7 @@ __global__ void kCgAp
     if (i < n)
     {
         double s = 0;
-        for (int k = rowPtr[i]; k < rowPtr[i+1]; k++) s += v[k]*p[col[k]];
+        GSAMG_ROW(i, rowPtr, s += v[k]*p[col[k]];)
         Ap[i] = s;
         a = p[i]*s;
     }
@@ -470,7 +615,7 @@ __global__ void kCgAp
 __global__ void kCgUpdate
 (
     const int n, const double* p, const double* Ap, double* x, double* r,
-    double* rOld, float* f, double* sc
+    float* f, double* sc
 )
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
@@ -479,7 +624,6 @@ __global__ void kCgUpdate
     if (i < n)
     {
         x[i] += alpha*p[i];
-        rOld[i] = r[i];
         const double ri = r[i] - alpha*Ap[i];
         r[i] = ri;
         f[i] = float(ri);
@@ -488,13 +632,14 @@ __global__ void kCgUpdate
     blockAdd(a, &sc[3]);
 }
 
-//- Flexible (Polak-Ribiere) beta = (rzNew - rOld.z)/rz: p = z + beta p
-__global__ void kCgP(const int n, const double* z, double* p, const double* sc)
+//- Flexible (Polak-Ribiere) beta = (r_new - r_old).z/rz = -alpha Ap.z/rz
+//  = -Ap.z/pAp: p = z + beta p
+__global__ void kCgP(const int n, const float* zf, double* p, const double* sc)
 {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const double beta = sc[0] != 0 ? (sc[2] - sc[5])/sc[0] : 0.0;
-    p[i] = z[i] + beta*p[i];
+    const double beta = sc[1] != 0 ? -sc[5]/sc[1] : 0.0;
+    p[i] = double(zf[i]) + beta*p[i];
 }
 
 //- rz = rzNew; pAp = rzNew = 0; save |r|_1 in sc[4]
@@ -525,6 +670,9 @@ class Solver
         int* agg = nullptr;             //!< row -> coarse row (all but the last level)
         int* map = nullptr;             //!< entry -> coarse entry
         float *x = nullptr, *t = nullptr, *b = nullptr;
+        float *kd = nullptr, *kq = nullptr, *ke = nullptr;   //!< K-cycle vectors
+        int *ss = nullptr, *sc = nullptr, *sm = nullptr;     //!< SELL-32 structure, CSR -> SELL map
+        double* vds = nullptr;                               //!< level 0: double SELL values
     };
 
     Options opt_;
@@ -535,8 +683,14 @@ class Solver
     std::vector<int> hRow_, hCol_;
 
     // CG vectors
-    double *r_ = nullptr, *z_ = nullptr, *p_ = nullptr, *Ap_ = nullptr, *rOld_ = nullptr;
-    double* lsc_ = nullptr;             //!< per-level coarse-correction dots
+    double *r_ = nullptr, *p_ = nullptr, *Ap_ = nullptr;
+    //- Per-level scalars (nSlot each): 0-1 the adaptive coarse-correction
+    //  dots, 2-6 the K-cycle's. Zero between uses: each level's first
+    //  post-smoothing sweep clears them after their readers have run.
+    static const int nSlot = 8;
+    int kLevels_ = 1;                   //!< K-cycle levels in use
+    double* slots_ = nullptr;
+    double* slots(const int l) { return slots_ + nSlot*l; }
     double* sc_ = nullptr;
     double* scHost_ = nullptr;
     cudaStream_t st_ = nullptr;
@@ -744,41 +898,54 @@ class Solver
             }
             else
             {
-                kJac0<<<nb(n), TPB, 0, st_>>>(n, L.wdinv, L.b, L.x);
+                kJac0<<<nb(n), TPB, 0, st_>>>(n, L.wdinv, L.b, L.x, nullptr, 0);
                 for (int s = 1; s < opt_.coarseSweeps; s++)
                 {
-                    kJac<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vf, L.wdinv, L.b, L.x, L.t);
+                    kJac<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vf, L.wdinv, L.b, L.x, L.t);
                     std::swap(L.x, L.t);
                 }
             }
             return;
         }
         Level& C = lv_[l+1];
-        if (l == 0)
-        {
-            GSAMG_CUDA(cudaMemsetAsync(lsc_, 0, 2*lv_.size()*sizeof(double), st_));
-        }
-        kJac0<<<nb(n), TPB, 0, st_>>>(n, L.wdinv, L.b, L.x);
+        kJac0<<<nb(n), TPB, 0, st_>>>(n, L.wdinv, L.b, L.x, C.b, C.n);
         for (int s = 1; s < opt_.sweeps; s++)
         {
-            kJac<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vf, L.wdinv, L.b, L.x, L.t);
+            kJac<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vf, L.wdinv, L.b, L.x, L.t);
             std::swap(L.x, L.t);
         }
-        GSAMG_CUDA(cudaMemsetAsync(C.b, 0, C.n*sizeof(float), st_));
-        kResRestrict<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vf, L.b, L.x, L.agg, C.b);
-        vcycle(l + 1);
-        if (opt_.adaptive)
+        kResRestrict<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vf, L.b, L.x, L.agg, C.b);
+        const bool kc =
+            opt_.kcycle && l + 1 <= kLevels_ && l + 2 < int(lv_.size());
+        if (kc)
         {
-            kCoarseDots<<<nb(C.n), TPB, 0, st_>>>(C.n, C.rowPtr, C.col, C.vf, C.b, C.x, lsc_ + 2*l);
-            kProlongA<<<nb(n), TPB, 0, st_>>>(n, L.agg, C.x, lsc_ + 2*l, L.x);
+            double* ks = slots(l) + 2;
+            vcycle(l + 1);
+            kK1<<<nb(C.n), TPB, 0, st_>>>(C.n, C.ss, C.sc, C.vf, C.b, C.x, C.kd, C.kq, ks);
+            kK2<<<nb(C.n), TPB, 0, st_>>>(C.n, C.kd, C.kq, C.ke, C.b, ks);
+            vcycle(l + 1);
+            kK3<<<nb(C.n), TPB, 0, st_>>>(C.n, C.ss, C.sc, C.vf, C.x, C.kq, C.b, ks);
+            kK4<<<nb(C.n), TPB, 0, st_>>>(C.n, C.kd, C.ke, C.x, ks);
+            kProlong<<<nb(n), TPB, 0, st_>>>(n, L.agg, C.x, 1.0f, L.x);
+        }
+        else if (opt_.adaptive)
+        {
+            vcycle(l + 1);
+            kCoarseDots<<<nb(C.n), TPB, 0, st_>>>(C.n, C.ss, C.sc, C.vf, C.b, C.x, slots(l));
+            kProlongA<<<nb(n), TPB, 0, st_>>>(n, L.agg, C.x, slots(l), L.x);
         }
         else
         {
+            vcycle(l + 1);
             kProlong<<<nb(n), TPB, 0, st_>>>(n, L.agg, C.x, opt_.coarseScale, L.x);
         }
-        for (int s = 0; s < opt_.sweeps; s++)
+        for (int s = 0; s < std::max(1, opt_.sweeps); s++)
         {
-            kJac<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vf, L.wdinv, L.b, L.x, L.t);
+            kJac<<<nb(n), TPB, 0, st_>>>
+            (
+                n, L.ss, L.sc, L.vf, L.wdinv, L.b, L.x, L.t,
+                s == 0 ? slots(l) : nullptr, s == 0 ? nSlot : 0
+            );
             std::swap(L.x, L.t);
         }
     }
@@ -788,12 +955,12 @@ class Solver
     {
         Level& L = lv_[0];
         const int n = L.n;
-        kCgAp<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vd, p_, Ap_, sc_);
+        kCgAp<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vds, p_, Ap_, sc_);
         GSAMG_CUDA(cudaMemsetAsync(sc_ + 3, 0, sizeof(double), st_));
-        kCgUpdate<<<nb(n), TPB, 0, st_>>>(n, p_, Ap_, x, r_, rOld_, L.b, sc_);
+        kCgUpdate<<<nb(n), TPB, 0, st_>>>(n, p_, Ap_, x, r_, L.b, sc_);
         vcycle(0);
-        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, rOld_, z_, p_, 0, sc_, 2);
-        kCgP<<<nb(n), TPB, 0, st_>>>(n, z_, p_, sc_);
+        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, Ap_, p_, 0, sc_, 2);
+        kCgP<<<nb(n), TPB, 0, st_>>>(n, L.x, p_, sc_);
         kCgRoll<<<1, 1, 0, st_>>>(sc_);
     }
 
@@ -848,24 +1015,47 @@ public:
             F.dpos = alloc<int>(F.n);
             kDiagPos<<<nb(F.n), TPB, 0, st_>>>(F.n, F.rowPtr, F.col, F.dpos);
 
-            // pass 1 on F, pass 2 on the intermediate Galerkin matrix
+            // pairwise passes, each on the Galerkin matrix of the last
             const size_t keep = mem_.size();
-            int* a1 = alloc<int>(F.n);
-            const int n1 = pairwise(F.n, F.rowPtr, F.col, F.vd, F.dpos, a1);
-            int *r1 = nullptr, *c1 = nullptr, nnz1 = 0;
-            int* m1 = alloc<int>(F.nnz);
-            galerkinStructure(F.n, F.nnz, F.rowPtr, F.col, a1, n1, r1, c1, nnz1, m1);
-            double* v1 = alloc<double>(nnz1);
-            kZeroD<<<nb(nnz1), TPB, 0, st_>>>(nnz1, v1);
-            kGalerkin<<<nb(F.nnz), TPB, 0, st_>>>(F.nnz, F.vd, m1, v1);
-            int* d1 = alloc<int>(n1);
-            kDiagPos<<<nb(n1), TPB, 0, st_>>>(n1, r1, c1, d1);
-            int* a2 = alloc<int>(n1);
-            const int nc = pairwise(n1, r1, c1, v1, d1, a2);
-            int* aggTmp = alloc<int>(F.n);
-            kCompose<<<nb(F.n), TPB, 0, st_>>>(F.n, a1, a2, aggTmp);
+            const int passes =
+                int(lv_.size()) - 1 >= opt_.deepFrom ? std::max(2, opt_.deepPasses) : 2;
+            int nCur = F.n, nnzCur = F.nnz;
+            const int* rp = F.rowPtr;
+            const int* cl = F.col;
+            const double* vv = F.vd;
+            const int* dp = F.dpos;
+            int* comp = nullptr;
+            for (int pass = 0; pass < passes; pass++)
+            {
+                int* a = alloc<int>(nCur);
+                const int nNew = pairwise(nCur, rp, cl, vv, dp, a);
+                if (comp)
+                {
+                    int* c2 = alloc<int>(F.n);
+                    kCompose<<<nb(F.n), TPB, 0, st_>>>(F.n, comp, a, c2);
+                    comp = c2;
+                }
+                else
+                {
+                    comp = a;
+                }
+                if (pass + 1 < passes)
+                {
+                    int *r1 = nullptr, *c1 = nullptr, nnz1 = 0;
+                    int* m1 = alloc<int>(nnzCur);
+                    galerkinStructure(nCur, nnzCur, rp, cl, a, nNew, r1, c1, nnz1, m1);
+                    double* v1 = alloc<double>(nnz1);
+                    kZeroD<<<nb(nnz1), TPB, 0, st_>>>(nnz1, v1);
+                    kGalerkin<<<nb(nnzCur), TPB, 0, st_>>>(nnzCur, vv, m1, v1);
+                    int* d1 = alloc<int>(nNew);
+                    kDiagPos<<<nb(nNew), TPB, 0, st_>>>(nNew, r1, c1, d1);
+                    rp = r1; cl = c1; vv = v1; dp = d1; nnzCur = nnz1;
+                }
+                nCur = nNew;
+            }
+            const int nc = nCur;
             std::vector<int> hAgg(F.n);
-            GSAMG_CUDA(cudaMemcpyAsync(hAgg.data(), aggTmp, F.n*sizeof(int), cudaMemcpyDeviceToHost, st_));
+            GSAMG_CUDA(cudaMemcpyAsync(hAgg.data(), comp, F.n*sizeof(int), cudaMemcpyDeviceToHost, st_));
             freeScratch(keep);
 
             if (nc > 0.8*F.n || nc < 1)
@@ -905,9 +1095,32 @@ public:
             Z.dpos = alloc<int>(Z.n);
             kDiagPos<<<nb(Z.n), TPB, 0, st_>>>(Z.n, Z.rowPtr, Z.col, Z.dpos);
         }
-        for (Level& L : lv_)
+        for (size_t l = 0; l < lv_.size(); l++)
         {
-            L.vf = alloc<float>(L.nnz);
+            Level& L = lv_[l];
+            const int nS = (L.n + 31)/32;
+            L.ss = alloc<int>(nS + 1);
+            GSAMG_CUDA(cudaMemsetAsync(L.ss, 0, (nS + 1)*sizeof(int), st_));
+            kSliceW<<<nb(nS), TPB, 0, st_>>>(L.n, L.rowPtr, L.ss);
+            thrust::inclusive_scan
+            (
+                thrust::cuda::par.on(st_),
+                thrust::device_ptr<int>(L.ss), thrust::device_ptr<int>(L.ss + nS + 1),
+                thrust::device_ptr<int>(L.ss)
+            );
+            int total = 0;
+            GSAMG_CUDA(cudaMemcpyAsync(&total, L.ss + nS, sizeof(int), cudaMemcpyDeviceToHost, st_));
+            GSAMG_CUDA(cudaStreamSynchronize(st_));
+            L.sc = alloc<int>(total);
+            L.sm = alloc<int>(L.nnz);
+            kSellFill<<<nb(L.n), TPB, 0, st_>>>(L.n, L.rowPtr, L.col, L.ss, L.sc, L.sm);
+            L.vf = alloc<float>(total);
+            GSAMG_CUDA(cudaMemsetAsync(L.vf, 0, size_t(total)*sizeof(float), st_));
+            if (l == 0)
+            {
+                L.vds = alloc<double>(total);
+                GSAMG_CUDA(cudaMemsetAsync(L.vds, 0, size_t(total)*sizeof(double), st_));
+            }
             L.wdinv = alloc<float>(L.n);
             L.x = alloc<float>(L.n);
             L.t = alloc<float>(L.n);
@@ -916,11 +1129,19 @@ public:
         if (Z.n <= opt_.denseMax) dense_ = alloc<float>(size_t(Z.n)*Z.n);
         const int n0 = lv_[0].n;
         r_ = alloc<double>(n0);
-        z_ = alloc<double>(n0);
         p_ = alloc<double>(n0);
         Ap_ = alloc<double>(n0);
-        rOld_ = alloc<double>(n0);
-        lsc_ = alloc<double>(2*lv_.size());
+        kLevels_ =
+            opt_.kcycleLevels >= 0 ? opt_.kcycleLevels
+          : (lv_[0].n >= opt_.kcycleLarge ? 2 : 1);
+        slots_ = alloc<double>(nSlot*lv_.size());
+        GSAMG_CUDA(cudaMemsetAsync(slots_, 0, nSlot*lv_.size()*sizeof(double), st_));
+        for (size_t l = 1; l + 1 < lv_.size(); l++)
+        {
+            lv_[l].kd = alloc<float>(lv_[l].n);
+            lv_[l].kq = alloc<float>(lv_[l].n);
+            lv_[l].ke = alloc<float>(lv_[l].n);
+        }
         sc_ = alloc<double>(8);
         refresh();
     }
@@ -932,10 +1153,54 @@ public:
         for (int l = 0; l + 1 < int(lv_.size()); l++) galerkinValues(l);
         for (Level& L : lv_)
         {
-            kToFloat<<<nb(L.n), TPB, 0, st_>>>(L.n, L.rowPtr, L.vd, L.dpos, opt_.omega, L.vf, L.wdinv);
+            kToFloat<<<nb(L.n), TPB, 0, st_>>>(L.n, L.rowPtr, L.vd, L.dpos, opt_.omega, L.sm, L.vf, L.vds, L.wdinv);
         }
         if (dense_) invertCoarsest();
         GSAMG_CUDA(cudaStreamSynchronize(st_));
+    }
+
+    //- Diagnostics: milliseconds per replay of graphs of (a) one CG
+    //  iteration, (b) vcycle(l) for each level, after a solve with this x
+    void profile(double* x, const int reps = 50)
+    {
+        auto timeGraph = [&](auto&& body) -> double
+        {
+            cudaGraph_t g;
+            cudaGraphExec_t e;
+            GSAMG_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            body();
+            GSAMG_CUDA(cudaStreamEndCapture(st_, &g));
+            GSAMG_CUDA(cudaGraphInstantiate(&e, g, 0));
+            cudaEvent_t a, b;
+            cudaEventCreate(&a); cudaEventCreate(&b);
+            GSAMG_CUDA(cudaGraphLaunch(e, st_));
+            cudaEventRecord(a, st_);
+            for (int i = 0; i < reps; i++) GSAMG_CUDA(cudaGraphLaunch(e, st_));
+            cudaEventRecord(b, st_);
+            cudaEventSynchronize(b);
+            float ms = 0;
+            cudaEventElapsedTime(&ms, a, b);
+            cudaGraphExecDestroy(e); cudaGraphDestroy(g);
+            cudaEventDestroy(a); cudaEventDestroy(b);
+            return ms/reps;
+        };
+        std::fprintf(stderr, "gsAmg profile: iteration %.3f ms\n", timeGraph([&]{ iteration(x); }));
+        for (int l = 0; l < int(lv_.size()); l++)
+        {
+            std::fprintf(stderr, "gsAmg profile: vcycle(%d) %.3f ms (n %d, nnz %d)\n",
+                l, timeGraph([&]{ vcycle(l); }), lv_[l].n, lv_[l].nnz);
+        }
+        Level& L = lv_[0];
+        const int n = L.n;
+        std::fprintf(stderr, "gsAmg profile: CG SpMV %.3f ms, update %.3f ms, z %.3f ms, p %.3f ms\n",
+            timeGraph([&]{ kCgAp<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vds, p_, Ap_, sc_); }),
+            timeGraph([&]{ kCgUpdate<<<nb(n), TPB, 0, st_>>>(n, p_, Ap_, x, r_, L.b, sc_); }),
+            timeGraph([&]{ kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, Ap_, p_, 0, sc_, 2); }),
+            timeGraph([&]{ kCgP<<<nb(n), TPB, 0, st_>>>(n, L.x, p_, sc_); }));
+        std::fprintf(stderr, "gsAmg profile: level-0 Jacobi %.3f ms, restrict %.3f ms, prolong %.3f ms\n",
+            timeGraph([&]{ kJac<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vf, L.wdinv, L.b, L.x, L.t, nullptr, 0); }),
+            timeGraph([&]{ kResRestrict<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vf, L.b, L.x, L.agg, lv_[1].b); }),
+            timeGraph([&]{ kProlong<<<nb(n), TPB, 0, st_>>>(n, L.agg, lv_[1].x, 1.0f, L.x); }));
     }
 
     //- Solve A x = b from the given x until |b - A x|_1 <= tolL1 or maxIter
@@ -945,7 +1210,7 @@ public:
         Level& L = lv_[0];
         const int n = L.n;
         GSAMG_CUDA(cudaMemsetAsync(sc_, 0, 8*sizeof(double), st_));
-        kCgRes<<<nb(n), TPB, 0, st_>>>(n, L.rowPtr, L.col, L.vd, b, x, r_, L.b, sc_);
+        kCgRes<<<nb(n), TPB, 0, st_>>>(n, L.ss, L.sc, L.vds, b, x, r_, L.b, sc_);
         GSAMG_CUDA(cudaMemcpyAsync(scHost_, sc_, 8*sizeof(double), cudaMemcpyDeviceToHost, st_));
         GSAMG_CUDA(cudaStreamSynchronize(st_));
         res.r0 = res.r = scHost_[3];
@@ -960,7 +1225,7 @@ public:
             return res;
         }
         vcycle(0);
-        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, nullptr, z_, p_, 1, sc_, 0);
+        kCgZ<<<nb(n), TPB, 0, st_>>>(n, L.x, r_, nullptr, p_, 1, sc_, 0);
 
         if (!graph_ || graphX_ != x)
         {

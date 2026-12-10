@@ -142,6 +142,11 @@ int main(int argc, char** argv)
         if (const char* s = std::getenv("SWEEPS")) o.sweeps = std::atoi(s);
         if (const char* s = std::getenv("OMEGA")) o.omega = float(std::atof(s));
         if (const char* s = std::getenv("MBETA")) o.matchBeta = std::atof(s);
+        if (const char* s = std::getenv("KCYCLE")) o.kcycle = std::atoi(s) != 0;
+        if (const char* s = std::getenv("KLEV")) o.kcycleLevels = std::atoi(s);
+        if (const char* s = std::getenv("DPASS")) o.deepPasses = std::atoi(s);
+        if (const char* s = std::getenv("DFROM")) o.deepFrom = std::atoi(s);
+        if (const char* s = std::getenv("CMAX")) o.coarseMax = std::atoi(s);
         if (const char* s = std::getenv("CSCALE")) { o.coarseScale = float(std::atof(s)); o.adaptive = false; }
         gsamg::Solver amg(o);
         CK(cudaDeviceSynchronize());
@@ -162,6 +167,7 @@ int main(int argc, char** argv)
             const gsamg::Result r = amg.solve(dB, dX, rel*r0, 1000);
             auto bb = clk::now();
             CK(cudaMemcpy(x.data(), dX, n*sizeof(double), cudaMemcpyDeviceToHost));
+            if (rep == 2 && std::getenv("GSAMG_PROFILE")) amg.profile(dX);
             std::printf("gsAmg   solve %.2f ms, %d its, |r|1/|r0|1 = %.2e (host check %.2e)%s\n",
                 ms(a, bb), r.iters, r.r/r0, l1res(n, rp, ci, v, b, x)/r0,
                 r.converged ? "" : "  NOT CONVERGED");
