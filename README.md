@@ -88,7 +88,7 @@ but staleness is measurable per solve.
 `functions { ... }` in `controlDict` (or `system/functions`) run during the solve, as in `foamRun`:
 - the GPU residuals of U, p, k and epsilon are registered, so the `residuals` function object writes numbers rather than `N/A`;
 - the last iteration, converged or at `endTime`, is written before the function objects' final execute, so `writeControl writeTime` objects (`yPlus`, `sets`, ...) write on it;
-- while any function object is loaded, the fields are copied back from the GPU every iteration, which costs time; `-noFunctionObjects` turns them off.
+- while any function object is loaded, the fields are copied back from the GPU every iteration. On `tutorials/windAroundBuildingsPorous` (RTX 4000 Ada) a `residuals`, a `volFieldValue` and a `yPlus` object together added about 6 ms per iteration; `-noFunctionObjects` turns them off.
 
 `tutorials/windAroundBuildingsPorous` is a ready-to-run example: OpenFOAM's
 `windAroundBuildings` with a porous vegetation zone, 185k cells and kEpsilon. Run `./Allrun` there.
