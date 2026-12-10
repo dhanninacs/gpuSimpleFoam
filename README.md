@@ -19,33 +19,68 @@ with the whole outer iteration on one NVIDIA GPU.
 The discretisation follows OpenFOAM 14 term by term, so a run gives the same answer as
 `foamRun`. When both solve each linear system tightly, the fields agree to round-off (about 1e-10).
 
-## Scope
+## Support matrix
+
+Anything outside this matrix stops the run at start-up, and the message names the entry (for a
+boundary condition, the field and the patch). Use `foamRun -solver incompressibleFluid` for those
+cases.
 
 | | Supported |
 | --- | --- |
-| Solver | steady, incompressible, SIMPLE (`solver incompressibleFluid;`) |
-| Turbulence | laminar; RAS `kEpsilon` or `realizableKE` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, or the atmospheric-boundary-layer `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
-| Gradients | `Gauss linear`, `cellLimited Gauss linear <k>` |
-| Convection | `bounded Gauss upwind / linear / linearUpwind` for U; `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>` for k and epsilon |
-| Laplacians | `Gauss linear corrected` / `uncorrected` / `limited <coefficient>` |
-| Boundaries | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `inletOutlet`, `atmosphericBoundaryLayerVelocity` / `...TurbulentKineticEnergy` / `...TurbulentEpsilon`, `symmetry` / `symmetryPlane`, walls |
-| fvModels | one or more `porosityForce` (`DarcyForchheimer`, any coordinate system); the coefficients may be in `porosityForce` or `porosityForceCoeffs` |
-| fvConstraints | one `limitMag` on `U` (`max`, with `cellZone all` or a named cellZone) |
-| Linear solvers | AmgX PCG with classical AMG for p; GPU Jacobi sweeps for U, k and epsilon, reported with OpenFOAM's normalised residual |
+| Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid` |
+| Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
+| Viscosity | `viscosityModel constant` |
+| Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
+| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`. Not `empty` (2-D), `wedge`, `cyclic`, `cyclicAMI` or `processor` |
+| `grad(p)` | `Gauss linear` |
+| `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
+| `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
+| `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>`, the same for both |
+| `div((nuEff*dev2(T(grad(U)))))` | `Gauss linear` |
+| Laplacians | `Gauss linear corrected`, `uncorrected` or `limited [corrected] <coefficient>`; the same for U and p (and k and epsilon) |
+| Interpolation | `linear` |
+| `fvModels` | one or more `porosityForce` with `DarcyForchheimer` (non-negative `d` and `f`, any uniform coordinate system); coefficients in `porosityForce`, `porosityForceCoeffs` or the model dictionary |
+| `fvConstraints` | one `limitMag` on `U` (`max`; `cellZone all` or a named cellZone) |
+| Function objects | loaded and executed as in `foamRun`, on fields copied back every iteration; tested with `residuals`, `volFieldValue` and `yPlus` (see [Run](#run)) |
 
-`SIMPLE::nCorrectors` is not used: gpuSimpleFoam always runs one pressure
-corrector per outer iteration. A value other than 1 is reported at start-up.
+**Boundary conditions**, per field:
 
-`Gauss linear limited` applies the limiter to the internal-face non-orthogonal
-correction; boundary faces keep the corrected treatment. `limitMag` is
-supported for `U` only, one constraint per case.
+| Field | Supported |
+| --- | --- |
+| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity` |
+| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane` |
+| `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `kqRWallFunction` |
+| `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `epsilonWallFunction` |
+| `nut` | `calculated`, `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
 
-Not supported:
-- `fvConstraints` other than `limitMag` on `U`, and more than one `limitMag`;
-- transient runs;
-- MPI or multiple GPUs.
+A wall-function patch needs the k, epsilon and nut wall functions together, and every
+`nutkWallFunction`-type patch the same `Cmu`, `kappa` and `E`. `Gauss linear limited` applies the
+limiter to the internal-face non-orthogonal correction; boundary faces keep the corrected treatment.
 
-The solver is single-GPU, double precision.
+### Where a run differs from `foamRun`
+
+Where gpuSimpleFoam does something other than what the case asks, it prints one line at start-up:
+
+| Prefix | Meaning |
+| --- | --- |
+| `[approximated]` | related but not the same |
+| `[ignored]` | read, and not acted on |
+| `[unread]` | never read: a typo, or a control `foamRun` has and gpuSimpleFoam doesn't |
+
+These are the lines it can print:
+
+- `[approximated]` **linear solvers**, on every run: p is solved with AmgX (PCG and classical AMG
+  with L1-Jacobi smoothing, or the case's `amgxConfig`), and U, k and epsilon with Jacobi sweeps,
+  whatever `solver`, `smoother` or `preconditioner` the case names. The case's `tolerance`,
+  `relTol` and `maxIter` apply, and the residuals are OpenFOAM's normalised ones.
+- `[ignored]` `SIMPLE.nCorrectors` other than 1: one pressure corrector per outer iteration.
+- `[ignored]` `SIMPLE.momentumPredictor no`: the predictor is always solved. The converged
+  solution is the same; the iterations to it differ.
+- `[ignored]` `minIter` in a solver dictionary.
+- `[ignored]` a `residualControl` entry that matches no solved field.
+- `[unread]` any other `SIMPLE` entry.
+
+`pRefCell` and `pRefPoint` are read through OpenFOAM's own `setRefCell`, as `foamRun` reads them.
 
 ## Build
 

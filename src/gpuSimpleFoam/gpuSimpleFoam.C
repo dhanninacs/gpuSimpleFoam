@@ -60,6 +60,7 @@ Description
 #include "nutkRoughWallFunctionFvPatchScalarField.H"
 #include "atmosphericBoundaryLayer.H"
 #include "Residuals.H"
+#include "findRefCell.H"
 #include <cstring>
 
 #include "gpuSimple.h"
@@ -95,25 +96,37 @@ void refuse(const string& what)
 {
     FatalErrorInFunction
         << "gpuSimpleFoam does not support " << what.c_str() << nl
-        << "It covers steady laminar incompressible flow with Gauss linear"
-        << " (or, for U, cellLimited Gauss linear) gradients, (bounded) Gauss"
-        << " upwind/linear/linearUpwind convection, Gauss linear"
-        << " corrected/uncorrected/limited Laplacians, fixedValue, noSlip,"
-        << " zeroGradient, slip, inletOutlet (U), the atmospheric-boundary-layer"
-        << " inlet and nut wall-function conditions, and symmetry conditions on"
-        << " patch, wall and symmetry patches, one or more DarcyForchheimer"
-        << " porosityForce models, a limitMag fvConstraint on U, and RAS"
-        << " kEpsilon or realizableKE with bounded Gauss limitedLinear or upwind"
-        << " k/epsilon convection, kqRWallFunction, epsilonWallFunction and"
-        << " nutkWallFunction, nutkRoughWallFunction,"
-        << " nutUSpaldingWallFunction or"
-        << " nutAtmosphericBoundaryLayerWallFunction."
-        << " Use foamRun -solver incompressibleFluid for this case."
+        << "The support matrix in its README lists what it covers:" << nl
+        << "    https://github.com/dhanninacs/gpuSimpleFoam#support-matrix" << nl
+        << "Use foamRun -solver incompressibleFluid for this case."
         << exit(FatalError);
 }
 
+//- A start-up notice: the case asked for something gpuSimpleFoam does
+//  differently from foamRun.  [approximated]: related but not the same;
+//  [ignored]: read and not acted on; [unread]: never read at all.
+void notice(const char* tag, const string& what)
+{
+    Info<< "[" << tag << "] " << what.c_str() << endl;
+}
+
+//- The solver (and smoother or preconditioner) a solver dictionary names
+string solverText(const dictionary& d)
+{
+    string s(d.lookupOrDefault<word>("solver", "(none)"));
+    if (d.found("smoother"))
+    {
+        s += " " + entryText(d, "smoother");
+    }
+    else if (d.found("preconditioner"))
+    {
+        s += " " + entryText(d, "preconditioner");
+    }
+    return s;
+}
+
 //- Boundary code of k, epsilon or nut
-int turbCode(const word& type, const word& field)
+int turbCode(const word& type, const word& field, const word& patch)
 {
     if (type == "fixedValue")
     {
@@ -160,11 +173,11 @@ int turbCode(const word& type, const word& field)
     {
         return GS_WALL_FUNCTION;
     }
-    refuse(string("the boundary condition ") + type + " on " + field);
+    refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
 }
 
-int bcCode(const word& type, const char* field, const bool vector)
+int bcCode(const word& type, const char* field, const bool vector, const word& patch)
 {
     if (type == "fixedValue" || type == "noSlip")
     {
@@ -188,7 +201,7 @@ int bcCode(const word& type, const char* field, const bool vector)
     {
         return GS_INLET_OUTLET;
     }
-    refuse(string("the boundary condition ") + type + " on " + field);
+    refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
 }
 
@@ -642,11 +655,40 @@ int main(int argc, char *argv[])
         const label nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
         if (nCorr != 1)
         {
-            WarningInFunction
-                << "SIMPLE.nCorrectors is " << nCorr << "; gpuSimpleFoam runs"
-                << " one pressure corrector per outer iteration, so the value"
-                << " is ignored. Set nCorrectors 1 for a like-for-like"
-                << " comparison with foamRun." << endl;
+            notice
+            (
+                "ignored",
+                "SIMPLE.nCorrectors " + Foam::name(nCorr) + ": gpuSimpleFoam runs one"
+                " pressure corrector per outer iteration. Set nCorrectors 1 for a"
+                " like-for-like comparison with foamRun."
+            );
+        }
+    }
+    if (!simple.lookupOrDefault<Switch>("momentumPredictor", true))
+    {
+        notice
+        (
+            "ignored",
+            "SIMPLE.momentumPredictor no: gpuSimpleFoam always solves the momentum"
+            " predictor. The converged solution is the same; the iterations to it differ."
+        );
+    }
+    {
+        // Every SIMPLE entry gpuSimpleFoam reads; anything else is unread
+        // (a typo, or a control foamRun has and this solver doesn't)
+        static const char* known[] =
+        {
+            "nNonOrthogonalCorrectors", "nCorrectors", "consistent", "momentumPredictor",
+            "pRefCell", "pRefPoint", "pRefValue", "residualControl"
+        };
+        forAllConstIter(dictionary, simple, iter)
+        {
+            bool found = false;
+            for (const char* k : known) found = found || iter().keyword() == k;
+            if (!found)
+            {
+                notice("unread", "SIMPLE." + iter().keyword());
+            }
         }
     }
     ctl.nNonOrthCorr = simple.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
@@ -658,10 +700,16 @@ int main(int argc, char *argv[])
       ? mesh.solution().fieldRelaxationFactor("p") : 0;
     ctl.pRefCell = -1;
     ctl.pRefValue = 0;
-    if (p.needReference())
     {
-        ctl.pRefCell = simple.lookupOrDefault<label>("pRefCell", 0);
-        ctl.pRefValue = simple.lookupOrDefault<scalar>("pRefValue", 0);
+        // OpenFOAM's own selection, as foamRun: pRefCell or pRefPoint, and a
+        // fatal error naming both when a closed domain has neither
+        label refCell = -1;
+        scalar refValue = 0;
+        if (setRefCell(p, simple, refCell, refValue))
+        {
+            ctl.pRefCell = refCell;
+            ctl.pRefValue = refValue;
+        }
     }
 
     scalar resU = -1, resP = -1, resK = -1, resEps = -1;
@@ -672,6 +720,25 @@ int main(int argc, char *argv[])
         resP = rc.lookupOrDefault<scalar>("p", -1);
         resK = rc.lookupOrDefault<scalar>("k", -1);
         resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
+        forAllConstIter(dictionary, rc, iter)
+        {
+            const keyType& kw = iter().keyword();
+            bool solved = kw.match("U") || kw.match("p");
+            if (ctl.turbulence)
+            {
+                solved = solved || kw.match("k") || kw.match("epsilon");
+            }
+            if (!solved)
+            {
+                notice
+                (
+                    "ignored",
+                    "SIMPLE.residualControl." + kw
+                  + ": names no field gpuSimpleFoam solves (U, p"
+                  + (ctl.turbulence ? ", k, epsilon)" : ")")
+                );
+            }
+        }
     }
 
     {
@@ -712,6 +779,42 @@ int main(int argc, char *argv[])
         {
             pConfig = sp.lookup<string>("amgxConfig");
             ctl.pAmgxConfig = pConfig.c_str();
+        }
+    }
+    {
+        // The linear solvers are the GPU's own, whatever fvSolution names;
+        // the tolerance, relTol and maxIter are the case's.  minIter is not.
+        const dictionary& sp = mesh.solution().solverDict("p");
+        notice
+        (
+            "approximated",
+            "p: the case names " + solverText(sp) + "; gpuSimpleFoam solves p with AmgX "
+          + (pConfig.empty() ? string("PCG and classical AMG (L1-Jacobi smoothing)") : string("and the case's amgxConfig"))
+          + " to the case's tolerance, relTol and maxIter"
+        );
+        wordList fields({"U"});
+        if (ctl.turbulence)
+        {
+            fields.append("k");
+            fields.append("epsilon");
+        }
+        for (const word& f : fields)
+        {
+            const dictionary& sd = mesh.solution().solverDict(f);
+            notice
+            (
+                "approximated",
+                f + ": the case names " + solverText(sd) + "; gpuSimpleFoam solves " + f
+              + " with Jacobi sweeps to the case's tolerance, relTol and maxIter"
+            );
+        }
+        fields.append("p");
+        for (const word& f : fields)
+        {
+            if (mesh.solution().solverDict(f).lookupOrDefault<label>("minIter", 0) > 0)
+            {
+                notice("ignored", f + ": minIter (gpuSimpleFoam stops at the tolerance)");
+            }
         }
     }
 
@@ -775,8 +878,8 @@ int main(int argc, char *argv[])
         {
             refuse("the patch type " + fvp.type() + " (" + fvp.name() + ")");
         }
-        const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true);
-        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false);
+        const int uType = bcCode(U.boundaryField()[patchi].type(), "U", true, fvp.name());
+        const int pType = bcCode(p.boundaryField()[patchi].type(), "p", false, fvp.name());
         // One log line per patch with the conditions as the case names them,
         // so a run shows which inlet, wall-function and roughness conditions
         // it took on.
@@ -803,9 +906,9 @@ int main(int argc, char *argv[])
             const volScalarField& k = mesh.lookupObject<volScalarField>("k");
             const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
             const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
-            const int kt = turbCode(k.boundaryField()[patchi].type(), "k");
-            const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon");
-            const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut");
+            const int kt = turbCode(k.boundaryField()[patchi].type(), "k", fvp.name());
+            const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon", fvp.name());
+            const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut", fvp.name());
             bcLine +=
                 ", k " + std::string(k.boundaryField()[patchi].type())
               + ", epsilon " + std::string(eps.boundaryField()[patchi].type())
