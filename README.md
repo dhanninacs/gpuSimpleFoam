@@ -96,9 +96,10 @@ export AMGX_DIR=/path/to/amgx/install      # include/amgx_c.h, lib/libamgxsh.so
 GS_CUDA_ARCH="89" ./Allwmake               # default "75 80 86 89"
 ```
 
-This builds two files:
+This builds three files:
 - `$FOAM_USER_LIBBIN/libgpuSimple.so`, the CUDA part, built by nvcc behind a plain C API (`gpuSimple.h`);
-- `$FOAM_USER_APPBIN/gpuSimpleFoam`.
+- `$FOAM_USER_APPBIN/gpuSimpleFoam`;
+- `$FOAM_USER_LIBBIN/libgpuAMGSolvers.so`, [`solver gpuAMG;`](#solver-gpuamg-for-any-openfoam-solver) for any OpenFOAM solver.
 
 On Windows, [FoamWin](https://github.com/dhanninacs/foamWin) ships a ready-built `gpuSimpleFoam.exe`. Its CUDA part is built by nvcc and MSVC as `gpuSimple.dll`, and the front end by MinGW.
 
@@ -188,6 +189,83 @@ narrows above about 2M cells, where both solvers are limited by memory bandwidth
 
 `tutorials/windAroundBuildingsPorous` is a ready-to-run example: OpenFOAM's
 `windAroundBuildings` with a porous vegetation zone, 185k cells and kEpsilon. Run `./Allrun` there.
+
+## solver gpuAMG for any OpenFOAM solver
+
+`libgpuAMGSolvers` makes gpuAMG an OpenFOAM linear solver. Any solver can then solve its
+symmetric equations on the GPU: the pressure of a transient `foamRun` case, `pcorr`, `p_rgh`, or
+a diffusion equation. Load the library in `controlDict` and name the solver per field:
+
+```
+libs ("libgpuAMGSolvers.so");      // system/controlDict
+
+p                                  // system/fvSolution, solvers
+{
+    solver          gpuAMG;
+    tolerance       1e-6;
+    relTol          0.05;
+}
+pFinal
+{
+    $p;
+    relTol          0;
+}
+```
+
+- **Residuals:** they are OpenFOAM's own, measured on the host after each solve, so the log,
+  `relTol` and `residualControl` mean what they do with `PCG` or `GAMG`. A GPU solve that stops
+  short of OpenFOAM's criterion is continued from where it stopped.
+- **Between solves:** each field keeps its sparsity pattern and AMG hierarchy on the GPU. Later
+  solves send only the new coefficients and recompute the coarse values. In a serial run the
+  coefficients go as OpenFOAM's own `diag`/`upper` arrays and are summed into the matrix on the
+  GPU.
+- **Parallel runs (`-parallel`) and cyclic patches:** processor and cyclic interfaces become
+  ordinary entries of one global matrix. The master rank gathers it, solves it on its GPU and
+  scatters the solution, so all ranks share one GPU and the answer does not depend on the
+  decomposition. `cyclicAMI`, non-conformal and other coupled interfaces stop the run and name
+  the field.
+- **Symmetric matrices only:** for an asymmetric one (U, k, epsilon) OpenFOAM stops with
+  "Unknown asymmetric matrix solver gpuAMG" and lists the solvers that take one.
+- **`gpuAMGKeepWarm`** (seconds, default 10): after a solve, one GPU thread spins until the next
+  solve or for at most this long. A GPU that idles while the host assembles the next equation
+  drops to its lowest clock, and on the RTX 4000 Ada below it took about 300 ms of load to come
+  back. A 1.7M-cell solve then took 356 ms instead of 86 ms. The spin keeps the card at its
+  working clock, at the cost of the power that clock draws; `0` turns it off.
+- **`gpuAMGTiming yes`:** every 20 solves, prints the milliseconds per solve spent gathering,
+  solving (upload, setup, iterations and download), scattering and checking the residual.
+
+Checked against GAMG with both solving tightly (`tolerance 1e-12; relTol 0`), on
+OpenFOAM 14's own tutorials and FoamWin's GPU check case:
+
+| Case | Agreement with GAMG (largest difference / range) |
+| --- | --- |
+| `cavity` (transient, 100 steps), serial | p 1e-12, U 1e-13 |
+| `cavity`, 4 ranks | p 5e-13, U 1e-13 |
+| `channel395` (LES, cyclic in two directions, 100 steps), serial and 4 ranks | U 3e-13 |
+| `pitzDailySteady`, 10 iterations | p and U 3e-11 |
+| FoamWin `cavityTransient` check case, serial / 2 ranks | 2.7e-12 / 2.0e-12 |
+
+In `channel395`, p is fixed only by a reference cell, so its level within the solve tolerance is
+arbitrary: GAMG and gpuAMG differ by a constant, and by 3e-7 of the range once the mean is
+removed. Over more iterations both steady and parallel runs of `pitzDailySteady` drift apart,
+but no more than GAMG and `PCG` drift from each other on the same case.
+
+Benchmark: `foamRun` on two public-tutorial-style meshes, seconds per time step
+(RTX 4000 Ada, i9-13900, Linux). The pressure equation uses the solver named in
+the column; everything else is identical.
+
+| Case | GAMG 1 rank | GAMG 10 ranks | AmgX 1 rank | gpuAMG 1 rank | AmgX 4 ranks | gpuAMG 4 ranks |
+|---|---:|---:|---:|---:|---:|---:|
+| Transient cavity, 1M cells (PISO, 2 correctors) | 14.7 | 6.6 | 7.9 | **7.3** | 3.8 | **3.1** |
+| Steady duct, 1.7M cells (kEpsilon) | 16.5 | 13.8 | 14.0 | **9.2** | 3.3 | **2.9** |
+
+gpuAMG needs 6-12 iterations per pressure solve against AmgX's 14-34.
+
+These runs shared the machine with an unrelated 8-rank job, so the CPU columns,
+GAMG on 10 ranks above all, are slower than on an idle machine. Both GPU solvers
+ran under the same load, so the AmgX/gpuAMG comparison holds. With 1 rank most
+of the step is OpenFOAM's own assembly on the CPU, which is why 4 ranks help
+both GPU solvers.
 
 ## Performance
 

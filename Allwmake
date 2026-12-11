@@ -11,8 +11,8 @@
 # Optional
 #     GS_CUDA_ARCH  compute capabilities, default "75 80 86 89"
 #
-# Installs $FOAM_USER_LIBBIN/libgpuSimple.so and
-# $FOAM_USER_APPBIN/gpuSimpleFoam.
+# Installs $FOAM_USER_LIBBIN/libgpuSimple.so, $FOAM_USER_APPBIN/gpuSimpleFoam
+# and $FOAM_USER_LIBBIN/libgpuAMGSolvers.so (solver gpuAMG for any solver).
 #
 # This file is part of gpuSimpleFoam and is distributed under the GNU General
 # Public License version 3; see the LICENSE file.
@@ -47,3 +47,6 @@ echo "Built $FOAM_USER_LIBBIN/libgpuSimple.so"
 
 wmake "$@" src/gpuSimpleFoam || exit $?
 echo "Built $FOAM_USER_APPBIN/gpuSimpleFoam"
+
+wmake "$@" src/gpuAMGSolvers || exit $?
+echo "Built $FOAM_USER_LIBBIN/libgpuAMGSolvers.so"

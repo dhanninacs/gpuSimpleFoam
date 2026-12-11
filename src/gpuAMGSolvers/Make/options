@@ -1,0 +1,13 @@
+# libgpuAMGSolvers: the gpuAMG lduMatrix solver, linked against libgpuSimple
+# (the CUDA part, built by ../../Allwmake with nvcc into FOAM_USER_LIBBIN).
+#   GS_LIBDIR  where libgpuSimple.so (Linux) or gpuSimple.lib (Windows/MinGW) is
+#   GS_RPATH   run-time path to it; set GS_RPATH= (empty) for a Windows build
+GS_LIBDIR ?= $(FOAM_USER_LIBBIN)
+GS_RPATH ?= -Wl,-rpath,$(GS_LIBDIR)
+
+EXE_INC = \
+    -I../gpuSimpleFoam
+
+LIB_LIBS = \
+    -lOpenFOAM \
+    -L$(GS_LIBDIR) -lgpuSimple $(GS_RPATH)

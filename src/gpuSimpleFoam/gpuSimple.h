@@ -239,6 +239,47 @@ GS_API void gsDestroy(gsSolver s);
 
 GS_API const char* gsLastError(void);
 
+
+/* gpuAMG for any OpenFOAM solver (libgpuAMGSolvers): one symmetric, definite
+   matrix of n rows in 0-based CSR, kept on the GPU between solves.  The
+   pattern is fixed at creation.  Every solve takes new values, rebuilds the
+   hierarchy's values (not its structure) and solves A x = b from x until
+   |b - A x|_1 <= tolL1 or maxIter iterations.  After it, one GPU thread spins
+   for up to keepWarmSeconds (0: none) or until the next solve, so the card
+   stays at its working clock while the host assembles the next system.
+   The solves return 0, 1 on an error (gsaLastError) or 2 if x is not finite. */
+typedef struct gsaMatrixImpl* gsaMatrix;
+
+GS_API gsaMatrix gsaCreate(int n, int nnz, const int* rowPtr, const int* col);
+
+/* Values as CSR (nnz) */
+GS_API int gsaSolve
+(
+    gsaMatrix a, const double* val, const double* b, double* x,
+    double tolL1, int maxIter, int* iters, double* rL1, double keepWarmSeconds
+);
+
+/* Values as OpenFOAM's ldu arrays, summed on the GPU at the CSR positions
+   given once by gsaSetLduMaps: diag (nCells) at diagPos, upper (nFaces) at
+   upperPos and lowerPos, and extra (nExtra) subtracted at extraPos. */
+GS_API int gsaSetLduMaps
+(
+    gsaMatrix a, int nCells, const int* diagPos,
+    int nFaces, const int* upperPos, const int* lowerPos,
+    int nExtra, const int* extraPos
+);
+
+GS_API int gsaSolveLdu
+(
+    gsaMatrix a, const double* diag, const double* upper, const double* extra,
+    const double* b, double* x,
+    double tolL1, int maxIter, int* iters, double* rL1, double keepWarmSeconds
+);
+
+GS_API void gsaDestroy(gsaMatrix a);
+
+GS_API const char* gsaLastError(void);
+
 #ifdef __cplusplus
 }
 #endif

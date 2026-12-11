@@ -2205,6 +2205,161 @@ void buildMesh(gsSolverImpl& s, const gsMesh& h)
 } // anonymous namespace
 
 
+// ------------------------------------------------- gpuAMG for lduMatrix solves
+
+namespace
+{
+    std::string gsaError_;
+
+    //- One thread that spins until told to stop or for at most ns: a GPU
+    //  that idles while the host works drops to its lowest clock and takes
+    //  about 300 ms of load to come back, so a short solve would run at a
+    //  tenth of its speed.
+    __global__ void kKeepWarm(volatile const int* stop, const unsigned long long ns)
+    {
+        unsigned long long t0, t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        do
+        {
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        } while (!*stop && t - t0 < ns);
+    }
+
+    struct KeepWarm
+    {
+        cudaStream_t st = nullptr;
+        int* stop = nullptr;    // mapped host memory
+        bool running = false;
+
+        void halt()
+        {
+            if (!running) return;
+            *reinterpret_cast<volatile int*>(stop) = 1;
+            cudaStreamSynchronize(st);
+            running = false;
+        }
+
+        void start(const double seconds)
+        {
+            halt();
+            if (seconds <= 0) return;
+            if (!st)
+            {
+                GS_CUDA(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+                GS_CUDA(cudaHostAlloc(&stop, sizeof(int), cudaHostAllocMapped));
+            }
+            int* dstop = nullptr;
+            GS_CUDA(cudaHostGetDevicePointer(&dstop, stop, 0));
+            *reinterpret_cast<volatile int*>(stop) = 0;
+            kKeepWarm<<<1, 1, 0, st>>>(dstop, static_cast<unsigned long long>(seconds*1e9));
+            running = true;
+        }
+    };
+    KeepWarm keepWarm_;
+    int nMatrices_ = 0;
+
+    //- val = sum of the ldu coefficients at their CSR positions (extra: the
+    //  interface coefficients, which Amul subtracts)
+    __global__ void kLduToCsr
+    (
+        const int n, const int* diagPos, const double* diag,
+        const int nF, const int* upperPos, const int* lowerPos, const double* upper,
+        const int nE, const int* extraPos, const double* extra, double* val
+    )
+    {
+        const int i = blockIdx.x*blockDim.x + threadIdx.x;
+        if (i < n) atomicAdd(&val[diagPos[i]], diag[i]);
+        if (i < nF)
+        {
+            atomicAdd(&val[upperPos[i]], upper[i]);
+            atomicAdd(&val[lowerPos[i]], upper[i]);
+        }
+        if (i < nE) atomicAdd(&val[extraPos[i]], -extra[i]);
+    }
+}
+
+
+struct gsaMatrixImpl
+{
+    int n = 0, nnz = 0;
+    int* rowPtr = nullptr;
+    int* col = nullptr;
+    double* val = nullptr;
+    double* b = nullptr;
+    double* x = nullptr;
+    //- pinned host staging: values (nnz, or the ldu arrays), b, x
+    double* hStage = nullptr;
+    size_t stageSize = 0;
+    // the ldu maps, for gsaSolveLdu
+    int nC = 0, nF = 0, nE = 0;
+    int* diagPos = nullptr;
+    int* upperPos = nullptr;
+    int* lowerPos = nullptr;
+    int* extraPos = nullptr;
+    double* ldu = nullptr;      // diag, upper, extra on the device
+    gsamg::Solver* amg = nullptr;
+
+    ~gsaMatrixImpl()
+    {
+        delete amg;
+        for (void* p : {static_cast<void*>(rowPtr), static_cast<void*>(col),
+            static_cast<void*>(val), static_cast<void*>(b), static_cast<void*>(x),
+            static_cast<void*>(diagPos), static_cast<void*>(upperPos),
+            static_cast<void*>(lowerPos), static_cast<void*>(extraPos),
+            static_cast<void*>(ldu)})
+        {
+            cudaFree(p);
+        }
+        cudaFreeHost(hStage);
+    }
+
+    void stage(const size_t count)
+    {
+        if (count <= stageSize) return;
+        cudaFreeHost(hStage);
+        hStage = nullptr;
+        GS_CUDA(cudaMallocHost(&hStage, count*sizeof(double)));
+        stageSize = count;
+    }
+
+    //- Host to device through the pinned buffer
+    void upload(double* dst, const double* src, const size_t count)
+    {
+        stage(count);
+        std::memcpy(hStage, src, count*sizeof(double));
+        GS_CUDA(cudaMemcpy(dst, hStage, count*sizeof(double), cudaMemcpyHostToDevice));
+    }
+
+    //- Refresh or set up the hierarchy, solve, and return x to the host
+    int solveUploaded
+    (
+        const double* bH, double* xH, double tolL1, int maxIter,
+        int* iters, double* rL1, double keepWarmSeconds
+    )
+    {
+        upload(b, bH, size_t(n));
+        upload(x, xH, size_t(n));
+        if (!amg)
+        {
+            amg = new gsamg::Solver();
+            amg->setup(n, nnz, rowPtr, col, val);
+        }
+        else
+        {
+            amg->refresh();
+        }
+        const gsamg::Result r = amg->solve(b, x, tolL1, maxIter);
+        stage(size_t(n));
+        GS_CUDA(cudaMemcpy(hStage, x, size_t(n)*sizeof(double), cudaMemcpyDeviceToHost));
+        std::memcpy(xH, hStage, size_t(n)*sizeof(double));
+        keepWarm_.start(keepWarmSeconds);
+        if (iters) *iters = r.iters;
+        if (rL1) *rL1 = r.r;
+        return r.finite ? 0 : 2;
+    }
+};
+
+
 // ---------------------------------------------------------------- C interface
 
 extern "C" {
@@ -2829,6 +2984,139 @@ int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut)
         lastError_ = e;
         return 1;
     }
+}
+
+
+const char* gsaLastError(void)
+{
+    return gsaError_.c_str();
+}
+
+
+gsaMatrix gsaCreate(int n, int nnz, const int* rowPtr, const int* col)
+{
+    gsaMatrixImpl* a = new gsaMatrixImpl();
+    try
+    {
+        a->n = n;
+        a->nnz = nnz;
+        GS_CUDA(cudaMalloc(&a->rowPtr, (size_t(n) + 1)*sizeof(int)));
+        GS_CUDA(cudaMalloc(&a->col, size_t(nnz)*sizeof(int)));
+        GS_CUDA(cudaMalloc(&a->val, size_t(nnz)*sizeof(double)));
+        GS_CUDA(cudaMalloc(&a->b, size_t(n)*sizeof(double)));
+        GS_CUDA(cudaMalloc(&a->x, size_t(n)*sizeof(double)));
+        GS_CUDA(cudaMemcpy(a->rowPtr, rowPtr, (size_t(n) + 1)*sizeof(int), cudaMemcpyHostToDevice));
+        GS_CUDA(cudaMemcpy(a->col, col, size_t(nnz)*sizeof(int), cudaMemcpyHostToDevice));
+        nMatrices_++;
+        return a;
+    }
+    catch (const std::string& e)
+    {
+        gsaError_ = e;
+        delete a;
+        return nullptr;
+    }
+}
+
+
+int gsaSetLduMaps
+(
+    gsaMatrix a, int nCells, const int* diagPos,
+    int nFaces, const int* upperPos, const int* lowerPos,
+    int nExtra, const int* extraPos
+)
+{
+    try
+    {
+        auto put = [](int*& d, const int* h, const int count)
+        {
+            GS_CUDA(cudaMalloc(&d, std::max(count, 1)*sizeof(int)));
+            if (count > 0)
+            {
+                GS_CUDA(cudaMemcpy(d, h, size_t(count)*sizeof(int), cudaMemcpyHostToDevice));
+            }
+        };
+        a->nC = nCells;
+        a->nF = nFaces;
+        a->nE = nExtra;
+        put(a->diagPos, diagPos, nCells);
+        put(a->upperPos, upperPos, nFaces);
+        put(a->lowerPos, lowerPos, nFaces);
+        put(a->extraPos, extraPos, nExtra);
+        GS_CUDA(cudaMalloc(&a->ldu, (size_t(nCells) + nFaces + nExtra + 1)*sizeof(double)));
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        gsaError_ = e;
+        return 1;
+    }
+}
+
+
+int gsaSolve
+(
+    gsaMatrix a, const double* val, const double* b, double* x,
+    double tolL1, int maxIter, int* iters, double* rL1, double keepWarmSeconds
+)
+{
+    try
+    {
+        keepWarm_.halt();
+        a->upload(a->val, val, size_t(a->nnz));
+        return a->solveUploaded(b, x, tolL1, maxIter, iters, rL1, keepWarmSeconds);
+    }
+    catch (const std::string& e)
+    {
+        gsaError_ = e;
+        return 1;
+    }
+}
+
+
+int gsaSolveLdu
+(
+    gsaMatrix a, const double* diag, const double* upper, const double* extra,
+    const double* b, double* x,
+    double tolL1, int maxIter, int* iters, double* rL1, double keepWarmSeconds
+)
+{
+    try
+    {
+        keepWarm_.halt();
+        const size_t nC = a->nC, nF = a->nF, nE = a->nE;
+        a->stage(nC + nF + nE);
+        std::memcpy(a->hStage, diag, nC*sizeof(double));
+        if (nF) std::memcpy(a->hStage + nC, upper, nF*sizeof(double));
+        if (nE) std::memcpy(a->hStage + nC + nF, extra, nE*sizeof(double));
+        GS_CUDA(cudaMemcpy(a->ldu, a->hStage, (nC + nF + nE)*sizeof(double), cudaMemcpyHostToDevice));
+        GS_CUDA(cudaMemset(a->val, 0, size_t(a->nnz)*sizeof(double)));
+        const int m = int(std::max(nC, std::max(nF, nE)));
+        kLduToCsr<<<blocks(m), TPB>>>
+        (
+            int(nC), a->diagPos, a->ldu,
+            int(nF), a->upperPos, a->lowerPos, a->ldu + nC,
+            int(nE), a->extraPos, a->ldu + nC + nF, a->val
+        );
+        GS_CUDA(cudaGetLastError());
+        return a->solveUploaded(b, x, tolL1, maxIter, iters, rL1, keepWarmSeconds);
+    }
+    catch (const std::string& e)
+    {
+        gsaError_ = e;
+        return 1;
+    }
+}
+
+
+void gsaDestroy(gsaMatrix a)
+{
+    if (!a) return;
+    if (--nMatrices_ <= 0)
+    {
+        keepWarm_.halt();
+    }
+    delete a;
 }
 
 
