@@ -31,7 +31,7 @@ cases.
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
 | Viscosity | `viscosityModel constant` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
-| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`. Not `empty` (2-D), `wedge`, `cyclic`, `cyclicAMI` or `processor` |
+| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`; `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not `empty` (2-D), `wedge`, `cyclic`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
 | `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
@@ -233,8 +233,10 @@ coupledSimpleFoam case runs unchanged with `gpuSimpleFoam` in place of `coupledS
   clips U after the solve (the flux stays the conservative coupled one) and, with
   `limitMagImplicit` (default on), also adds coupledSimpleFoam's implicit drag, an integral
   controller with gain `limitMagGain` (default 0.3), printed every outer iteration.
+- **Energy and conjugate heat transfer, as coupledSimpleFoam** (`solveEnergy yes`, optionally
+  `solidRegions (...)`): see [below](#energy-and-conjugate-heat-transfer-on-the-gpu).
 - **Not in the GPU coupled mode yet** (the run stops and says so): `transient`,
-  `pseudoTransient`, `solveEnergy` and conjugate regions, `rhieChowFactor` other than 1,
+  `pseudoTransient`, `rhieChowFactor` other than 1,
   `amgxPrecision mixed`. `adaptiveTolerance`, `pcReuseInterval`
   and `relTolReduction` are read and ignored, and a `linearSolver` other than gpuAMG or AmgX is
   replaced by gpuAMG; each prints a notice. The SIMPLE mode's support matrix applies otherwise.
@@ -288,6 +290,57 @@ faster AmgX smoother here. Linear solves: their wall time summed over the run, i
   262k cells and 60.4 s at 1M in the previous benchmark.
 - These runs shared the machine with an unrelated job using the CPU (load average 8.7), which
   the GPU-resident runs barely use.
+
+#### Energy and conjugate heat transfer on the GPU
+
+With `solveEnergy yes` in `COUPLED`, the temperature equation of coupledSimpleFoam is assembled
+and solved on the GPU after each outer iteration's p-U solve and turbulence update, with the
+same terms: `div(phi,T) - laplacian(alphaEff,T)` with `alphaEff = nu/Pr + nut/Prt`, the same
+`Pr`, `Prt` and `rhoCp` keys, `relaxationFactors.equations.T` and `residualControl T`.
+
+- **Schemes:** `div(phi,T)` `Gauss` or `bounded Gauss` with `upwind`, `linear` or
+  `linearUpwind grad(T)` (`grad(T)` `Gauss linear`); `laplacian(alphaEff,T)` `Gauss linear
+  corrected` or `uncorrected`.
+- **T boundary conditions:** `fixedValue`, `zeroGradient`, `symmetry`, `symmetryPlane`, `slip`,
+  `inletOutlet` and `fixedGradient`.
+- **Conjugate regions** (`solidRegions`, made by `splitMeshRegions -cellZones`): each solid's
+  `-laplacian(kappa,T)` (`kappa` from its `physicalProperties`) goes into the same matrix as the
+  fluid's, joined at the `<fluid>_to_<solid>` interface faces by the series conductance of the
+  two half-cells, as coupledSimpleFoam's monolithic conjugate system; the interface temperature
+  is written back to both sides. Solid patches: `fixedValue`, `zeroGradient`, `fixedGradient`,
+  `symmetry`, `symmetryPlane`. A non-orthogonal solid, or one with any other boundary type, is
+  reassembled by OpenFOAM on the host each iteration and its rows uploaded (the fluid rows never
+  leave the GPU).
+- **The solve:** AmgX (PBiCGStab, aggregation AMG) to `solvers.T`'s tolerance, or to
+  `conjugateTolerance` (default 1e-10) with conjugate regions; `conjugateSolver Eigen` is
+  replaced by it with a notice.
+- **Tutorial:** [tutorials/conjugateSlab](tutorials/conjugateSlab), a laminar channel over a
+  solid slab heated from below (`./Allrun`: blockMesh, topoSet, splitMeshRegions, then
+  `gpuSimpleFoam -region fluid`).
+
+Checked against coupledSimpleFoam 5a47b49 (fluid + solid T on its Eigen direct solver, p-U on
+SparseLU), each run to its `residualControl`:
+
+| Case | Outer iterations (CPU / GPU) | Largest difference / range | Wall time (CPU / GPU) |
+| --- | --- | --- | --- |
+| Heated duct, laminar, Pr 7, `linearUpwind` | 11 / 11 | T 1.8e-10, U 1.1e-11, p 1.2e-11 | 5 s / 2 s |
+| Duct, kEpsilon with wall functions, heated wall (`fixedGradient`), `inletOutlet` outlet, `bounded upwind` | 59 / 59 | T 2.2e-12, U 4.8e-13, p 3.3e-13, k 5.4e-12, epsilon 5.1e-12 | 391 s / 7 s |
+| The same with `div(phi,T)` `Gauss linear` and T relaxation 0.9 | 151 / 151 | T 5.4e-12, U 7.4e-14, p 5.1e-14, k 1.1e-12, epsilon 2.2e-12 | 1027 s / 16 s |
+| The same with `div(phi,T)` `Gauss linearUpwind grad(T)` | 60 / 60 | T 6.1e-12, U 3.3e-13, p 2.4e-13, k 5.7e-12, epsilon 5.9e-12 | 412 s / 7 s |
+| Conjugate slab, 3000 fluid + 1000 solid cells, heated from below (`fixedGradient`) | 11 / 11 | fluid T 5.4e-11, solid T 6.6e-11, U 4.8e-11, p 5.5e-12 | 4 s / 1 s |
+| The same, mesh sheared 31 degrees (non-orthogonal) | 16 / 16 | fluid T 1.9e-10, solid T 2.4e-10, U 6.0e-13, p 5.3e-14 | 6 s / 3 s |
+| Conjugate slab, 240x96x24: 414,720 fluid + 138,240 solid cells, mesh sheared 17 degrees | 11 / 11 | fluid T 9.5e-11, solid T 3.9e-11, U 7.8e-14, p 5.9e-15 | **1020 s / 32 s** |
+
+In the 553k-cell conjugate run, both sides used block AmgX for p-U (DILU smoother); the CPU side
+was coupledSimpleFoam's AmgX backend, plus its serial Eigen BiCGSTAB for the fluid-solid
+temperature system, on a machine shared with an 8-rank job. With the gpuAMG default, the GPU run
+took 35 s. Of that, the temperature solve is 1.1-2.0 s per outer iteration, its assembly 2 ms
+and the p-U solve 0.3-0.4 s. The temperature solve builds a new AmgX hierarchy every iteration,
+so reusing it is the next speed-up.
+The sheared case found a bug in the coupled mode's boundary Rhie-Chow term, now fixed: on a
+non-orthogonal boundary face it used `Cf - C` where OpenFOAM uses the patch-normal part of it,
+`n (n . (Cf - C))`, which moved U and p by 7e-4 of their range on that mesh (an orthogonal mesh
+is unaffected).
 
 ## solver gpuAMG for any OpenFOAM solver
 

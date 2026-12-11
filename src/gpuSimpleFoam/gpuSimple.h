@@ -293,6 +293,76 @@ GS_API int gsCoupledAssemble(gsSolver s, gsCoupledReport* report);
    then (RAS) correct k, epsilon and nut, reported in turbulence */
 GS_API int gsCoupledSolve(gsSolver s, gsCoupledReport* report, gsReport* turbulence);
 
+/* ------------------------------------------------------------------ energy
+   coupledSimpleFoam's COUPLED solveEnergy on the GPU: the passive
+   temperature div(phi,T) - laplacian(alphaEff,T), alphaEff = nu/Pr + nut/Prt,
+   on the coupled solve's conservative flux, and with solid regions the
+   conjugate system: every region's temperature in one matrix, the
+   interfaces as series conductances
+       G = |Sf| / (1/(rhoCp alphaEff_f delta_f) + 1/(kappa_s delta_s)).
+   The fluid rows and the interface terms are assembled on the GPU every
+   outer iteration; the solid rows (-laplacian(kappa,T) with their boundary
+   coefficients and non-orthogonal correction) come from the host, once, or
+   every iteration through gsEnergySetSolid when they depend on T. */
+
+/* fluid T boundary condition codes (bTType) */
+enum
+{
+    GSE_FIXED_VALUE = 0,    /* bTRef: the value */
+    GSE_ZERO_GRADIENT = 1,  /* also symmetry and slip */
+    GSE_INLET_OUTLET = 2,   /* bTRef: inletValue where phi < 0 */
+    GSE_FIXED_GRADIENT = 3, /* bTRef: the gradient */
+    GSE_INTERFACE = 4       /* conjugate interface face (the pair lists) */
+};
+
+typedef struct
+{
+    const int* bTType;       /* nB */
+    const double* bTRef;     /* nB */
+    const double* T;         /* fluid cells */
+    const double* Tb;        /* fluid boundary faces (initial values) */
+    int divScheme;           /* div(phi,T): 0 upwind, 1 linearUpwind (Gauss
+                                linear gradient), 2 linear */
+    int bounded;             /* bounded Gauss: - Sp(div(phi)) */
+    int nonOrthCorrection;   /* laplacian corrected (1) or not (0) */
+    double Pr, Prt, rhoCp;
+    double relax;            /* relaxationFactors equations T, 0: none */
+    double tolerance, relTol;
+    int maxIter;
+    int smoother;            /* AmgX smoother: 0 GS, 1 DILU */
+
+    /* solids, numbered after the fluid cells (row nFluid + i) */
+    int nSolidCells;
+    int nSolidFaces;         /* internal faces of all solids */
+    const int* sOwn;         /* combined row numbers */
+    const int* sNei;
+    const double* sUpper;    /* -laplacian(kappa, T): symmetric */
+    const double* sDiag;     /* with every non-interface patch's internalCoeffs */
+    const double* sSource;   /* with boundaryCoeffs and the correction */
+    const double* Ts;        /* initial solid temperature */
+    int nInterface;          /* interface face pairs */
+    const int* ifB;          /* fluid boundary face */
+    const int* ifS;          /* solid cell, combined row number */
+    const double* ifHS;      /* kappa_s delta_s of the solid face */
+} gsEnergyControls;
+
+typedef struct
+{
+    double res0, res1;       /* OpenFOAM-normalised residual before and after */
+    int iters;               /* AmgX iterations (all attempts) */
+    int attempts;
+    double tAssemble, tSolve;
+} gsEnergyReport;
+
+GS_API int gsEnergyInit(gsSolver s, const gsEnergyControls* ctrl);
+/* After gsCoupledSolve: assemble and solve on the current flux and nut */
+GS_API int gsEnergySolve(gsSolver s, gsEnergyReport* report);
+/* New solid diagonal and source (nSolidCells each) */
+GS_API int gsEnergySetSolid(gsSolver s, const double* sDiag, const double* sSource);
+/* Fluid T (cells), its boundary values (nB), solid T (cells), and the
+   interface temperature of each pair (nInterface); any may be NULL */
+GS_API int gsEnergyGetFields(gsSolver s, double* T, double* Tb, double* Ts, double* Tw);
+
 
 GS_API void gsDestroy(gsSolver s);
 

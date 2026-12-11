@@ -61,6 +61,10 @@ Description
 #include "atmosphericBoundaryLayer.H"
 #include "Residuals.H"
 #include "findRefCell.H"
+#include "fixedGradientFvPatchFields.H"
+#include "PtrList.H"
+#include <algorithm>
+#include <functional>
 #include <cstring>
 
 #include "gpuSimple.h"
@@ -210,9 +214,16 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
 
 int main(int argc, char *argv[])
 {
+    #include "addRegionOption.H"
     #include "setRootCase.H"
     #include "createTime.H"
-    #include "createMesh.H"
+    // The mesh of -region <name> (the fluid region of a conjugate case), else
+    // the default region, as coupledSimpleFoam
+    #include "setRegionName.H"
+    Foam::fvMesh mesh
+    (
+        Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
+    );
 
     // The momentum transport model constructs OpenFOAM's fvConstraints from
     // system/fvConstraints. foamRun gets the constraint types from the solver
@@ -723,7 +734,9 @@ int main(int argc, char *argv[])
         }
     }
 
-    scalar resU = -1, resP = -1, resK = -1, resEps = -1;
+    scalar resU = -1, resP = -1, resK = -1, resEps = -1, resT = -1;
+    const bool solveEnergy =
+        coupledMode && coupledDict.lookupOrDefault<Switch>("solveEnergy", false);
     const dictionary& controlDict = coupledMode ? coupledDict : simple;
     if (coupledMode)
     {
@@ -738,6 +751,7 @@ int main(int argc, char *argv[])
         resP = rc.lookupOrDefault<scalar>("p", resP);
         resK = rc.lookupOrDefault<scalar>("k", -1);
         resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
+        if (solveEnergy) resT = rc.lookupOrDefault<scalar>("T", -1);
         forAllConstIter(dictionary, rc, iter)
         {
             const keyType& kw = iter().keyword();
@@ -746,6 +760,10 @@ int main(int argc, char *argv[])
             {
                 solved = solved || kw.match("k") || kw.match("epsilon");
             }
+            if (solveEnergy)
+            {
+                solved = solved || kw.match("T");
+            }
             if (!solved)
             {
                 notice
@@ -753,7 +771,8 @@ int main(int argc, char *argv[])
                     "ignored",
                     word(coupledMode ? "COUPLED" : "SIMPLE") + ".residualControl." + kw
                   + ": names no field gpuSimpleFoam solves (U, p"
-                  + (ctl.turbulence ? ", k, epsilon)" : ")")
+                  + (ctl.turbulence ? ", k, epsilon" : "")
+                  + (solveEnergy ? ", T)" : ")")
                 );
             }
         }
@@ -870,7 +889,9 @@ int main(int argc, char *argv[])
             "amgxConfig", "residualFloor", "timing", "gpuAMGSetupInterval", "transient", "pseudoTransient",
             "solveEnergy", "solidRegions", "rhieChowFactor", "amgxPrecision",
             "adaptiveTolerance", "pcReuseInterval", "amgxReuse", "relTolReduction",
-            "limitMagImplicit", "limitMagGain", "amgxVerbose"
+            "limitMagImplicit", "limitMagGain", "amgxVerbose", "Pr", "Prt", "rhoCp",
+            "conjugateSolver", "conjugateTolerance", "conjugateMaxIter",
+            "conjugateSmoother", "conjugateRelTol"
         };
         forAllConstIter(dictionary, coupledDict, iter)
         {
@@ -889,13 +910,22 @@ int main(int argc, char *argv[])
         {
             refuse("COUPLED pseudoTransient yes");
         }
-        if
-        (
-            coupledDict.lookupOrDefault<Switch>("solveEnergy", false)
-         || coupledDict.found("solidRegions")
-        )
+        if (!solveEnergy && coupledDict.found("solidRegions"))
         {
-            refuse("COUPLED solveEnergy or solidRegions (energy and conjugate heat transfer)");
+            notice("ignored", "COUPLED.solidRegions: solveEnergy is off");
+        }
+        if (solveEnergy && coupledDict.found("conjugateSolver"))
+        {
+            notice
+            (
+                "approximated",
+                "COUPLED.conjugateSolver " + word(coupledDict.lookup("conjugateSolver"))
+              + ": the GPU solves the temperature system with AmgX"
+            );
+        }
+        if (solveEnergy && coupledDict.found("conjugateRelTol"))
+        {
+            notice("ignored", "COUPLED.conjugateRelTol: every energy solve goes to its tolerance");
         }
         if (coupledDict.lookupOrDefault<scalar>("rhieChowFactor", 1.0) != 1.0)
         {
@@ -1068,7 +1098,7 @@ int main(int argc, char *argv[])
         (
             fvp.coupled()
          || !(
-                fvp.type() == "patch" || fvp.type() == "wall"
+                fvp.type() == "patch" || fvp.type() == "wall" || fvp.type() == "mappedWall"
              || fvp.type() == "symmetry" || fvp.type() == "symmetryPlane"
              )
         )
@@ -1410,6 +1440,503 @@ int main(int argc, char *argv[])
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
         }
+
+        // ------------------------------------------------------ energy
+        // coupledSimpleFoam's COUPLED solveEnergy and, with solidRegions,
+        // its conjugateEnergy: the same equations and interface treatment,
+        // assembled and solved on the GPU (gsEnergy.cuh)
+        autoPtr<volScalarField> TPtr;
+        PtrList<fvMesh> solids;
+        PtrList<volScalarField> Ts;
+        List<scalar> kappa;
+        // interface pairs: solid region, solid patch, solid face, pair index
+        struct ifPair { label s, sp, sf; };
+        List<ifPair> ifPairs;
+        labelList solidOffset;
+        // fluid interface face (boundary numbering) of each pair
+        std::vector<int> eIfB, eIfS;
+        std::vector<double> eIfHS;
+        bool solidDynamic = false;
+        label nSolidCells = 0;
+        std::vector<double> sDiag, sSrc;
+        std::vector<int> fluidIfPatch;   // fluid patches that are interfaces
+
+        // -laplacian(kappa, T) of solid s with the boundary coefficients of
+        // every non-interface patch (conjugateEnergy's region())
+        auto solidMatrix = [&](const label si, std::vector<double>& D, std::vector<double>& S, std::vector<double>* up)
+        {
+            const fvMesh& sm = solids[si];
+            volScalarField& T = Ts[si];
+            const dimensionedScalar k("kappa", dimless, kappa[si]);
+            fvScalarMatrix TEqn(-fvm::laplacian(k, T));
+            const label off = solidOffset[si] - nC;
+            forAll(T, c)
+            {
+                D[off + c] = TEqn.diag()[c];
+                S[off + c] = TEqn.source()[c];
+            }
+            forAll(sm.boundary(), pi)
+            {
+                bool skip = false;
+                for (const ifPair& q : ifPairs) skip = skip || (q.s == si && q.sp == pi);
+                if (skip) continue;
+                const labelUList& fc = sm.boundary()[pi].faceCells();
+                const scalarField& ic = TEqn.internalCoeffs()[pi];
+                const scalarField& bc = TEqn.boundaryCoeffs()[pi];
+                forAll(fc, i)
+                {
+                    D[off + fc[i]] += ic[i];
+                    S[off + fc[i]] += bc[i];
+                }
+            }
+            if (up)
+            {
+                if (TEqn.hasLower())
+                {
+                    FatalErrorInFunction << "solid " << sm.name()
+                        << ": an asymmetric Laplacian" << exit(FatalError);
+                }
+                up->insert(up->end(), TEqn.upper().begin(), TEqn.upper().end());
+            }
+        };
+
+        std::function<void()> unpackEnergy = [](){};
+        std::vector<double> hT, hTb, hTs, hTw;
+        // the interface temperatures exist after the first energy solve;
+        // before it the solid interface patches keep their file values
+        bool energySolved = false;
+        auto pullEnergy = [&]()
+        {
+            if (gsEnergyGetFields(gs, hT.data(), hTb.data(), hTs.data(), hTw.data()))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            forAll(solids, si)
+            {
+                volScalarField& T = Ts[si];
+                const label off = solidOffset[si] - nC;
+                forAll(T, c) T[c] = hTs[off + c];
+            }
+            if (energySolved)
+            {
+                forAll(ifPairs, i)
+                {
+                    const ifPair& q = ifPairs[i];
+                    Ts[q.s].boundaryFieldRef()[q.sp][q.sf] = hTw[i];
+                }
+            }
+            forAll(Ts, si) Ts[si].correctBoundaryConditions();
+        };
+
+        if (solveEnergy)
+        {
+            const scalar Pr = coupledDict.lookupOrDefault<scalar>("Pr", 0.71);
+            const scalar Prt = coupledDict.lookupOrDefault<scalar>("Prt", 0.85);
+            if (Pr <= 0 || Prt <= 0)
+            {
+                FatalErrorInFunction << "Pr (" << Pr << ") and Prt (" << Prt
+                    << ") must be positive" << exit(FatalError);
+            }
+            TPtr.reset
+            (
+                new volScalarField
+                (
+                    IOobject("T", runTime.name(), mesh, IOobject::MUST_READ, IOobject::AUTO_WRITE),
+                    mesh
+                )
+            );
+            volScalarField& T = TPtr();
+            const bool conjugate = coupledDict.found("solidRegions");
+
+            gsEnergyControls ectl;
+            std::memset(&ectl, 0, sizeof(ectl));
+            ectl.Pr = Pr;
+            ectl.Prt = Prt;
+            ectl.rhoCp = conjugate ? coupledDict.lookup<scalar>("rhoCp") : 1.0;
+
+            // div(phi,T)
+            {
+                ITstream& is = mesh.schemes().div("div(phi,T)");
+                wordList w;
+                forAll(is, k)
+                {
+                    w.append(is[k].isWord() ? is[k].wordToken() : word("?"));
+                }
+                label i = 0;
+                if (i < w.size() && w[i] == "bounded") { ectl.bounded = 1; i++; }
+                if (i + 1 >= w.size() || w[i] != "Gauss")
+                {
+                    refuse("the div(phi,T) scheme (Gauss upwind, linearUpwind or linear)");
+                }
+                const word sch = w[i + 1];
+                if (sch == "upwind") ectl.divScheme = 0;
+                else if (sch == "linear") ectl.divScheme = 2;
+                else if (sch == "linearUpwind")
+                {
+                    ectl.divScheme = 1;
+                    const word gname = i + 2 < w.size() ? w[i + 2] : word("grad(T)");
+                    ITstream& gs2 = mesh.schemes().grad(gname);
+                    const word g1(gs2.size() > 0 && gs2[0].isWord() ? gs2[0].wordToken() : word("?"));
+                    const word g2(gs2.size() > 1 && gs2[1].isWord() ? gs2[1].wordToken() : word("?"));
+                    if (g1 != "Gauss" || g2 != "linear")
+                    {
+                        refuse("the gradient scheme " + gname + " of div(phi,T) (Gauss linear)");
+                    }
+                }
+                else
+                {
+                    refuse("the div(phi,T) scheme " + sch + " (upwind, linearUpwind or linear)");
+                }
+            }
+            // laplacian(alphaEff,T)
+            {
+                ITstream& is = mesh.schemes().laplacian("laplacian(alphaEff,T)");
+                auto wk = [&is](const label k)
+                {
+                    return k < is.size() && is[k].isWord() ? is[k].wordToken() : word("?");
+                };
+                const word a(wk(0)), b(wk(1)), c(wk(2));
+                if (a != "Gauss" || b != "linear" || (c != "corrected" && c != "uncorrected"))
+                {
+                    refuse("the laplacian(alphaEff,T) scheme (Gauss linear corrected or uncorrected)");
+                }
+                ectl.nonOrthCorrection = c == "corrected";
+                if (ectl.nonOrthCorrection)
+                {
+                    ITstream& gs2 = mesh.schemes().grad("grad(T)");
+                    const word g1(gs2.size() > 0 && gs2[0].isWord() ? gs2[0].wordToken() : word("?"));
+                    const word g2(gs2.size() > 1 && gs2[1].isWord() ? gs2[1].wordToken() : word("?"));
+                    if (g1 != "Gauss" || g2 != "linear")
+                    {
+                        refuse("the gradient scheme grad(T) (Gauss linear)");
+                    }
+                }
+            }
+
+            const word smoother
+            (
+                coupledDict.lookupOrDefault<word>
+                (
+                    "conjugateSmoother", coupledDict.lookupOrDefault<word>("amgxSmoother", "GS")
+                )
+            );
+            ectl.smoother = smoother == "DILU" ? 1 : 0;
+            if (conjugate)
+            {
+                ectl.tolerance = coupledDict.lookupOrDefault<scalar>("conjugateTolerance", 1e-10);
+                ectl.relTol = 0;
+                ectl.maxIter = coupledDict.lookupOrDefault<label>("conjugateMaxIter", 1000);
+            }
+            else
+            {
+                const dictionary& sT = mesh.solution().solverDict("T");
+                ectl.tolerance = sT.lookupOrDefault<scalar>("tolerance", 1e-6);
+                ectl.relTol = sT.lookupOrDefault<scalar>("relTol", 0);
+                ectl.maxIter = sT.lookupOrDefault<label>("maxIter", 1000);
+                if (mesh.solution().relaxEquation("T"))
+                {
+                    ectl.relax = mesh.solution().equationRelaxationFactor("T");
+                }
+            }
+
+            // solids
+            solidOffset.setSize(0);
+            if (conjugate)
+            {
+                const wordList names(coupledDict.lookup("solidRegions"));
+                solids.setSize(names.size());
+                Ts.setSize(names.size());
+                kappa.setSize(names.size());
+                solidOffset.setSize(names.size());
+                label off = nC;
+                forAll(names, si)
+                {
+                    solids.set
+                    (
+                        si, new fvMesh(IOobject(names[si], runTime.name(), runTime, IOobject::MUST_READ))
+                    );
+                    Ts.set
+                    (
+                        si,
+                        new volScalarField
+                        (
+                            IOobject("T", runTime.name(), solids[si], IOobject::MUST_READ, IOobject::AUTO_WRITE),
+                            solids[si]
+                        )
+                    );
+                    IOdictionary props
+                    (
+                        IOobject
+                        (
+                            "physicalProperties", runTime.constant(), solids[si],
+                            IOobject::MUST_READ, IOobject::NO_WRITE, false
+                        )
+                    );
+                    kappa[si] =
+                        props.found("kappa")
+                      ? props.lookup<scalar>("kappa")
+                      : props.subDict("mixture").subDict("transport").lookup<scalar>("kappa");
+                    solidOffset[si] = off;
+                    off += solids[si].nCells();
+                    Info<< "Conjugate region " << names[si] << ": " << solids[si].nCells()
+                        << " cells, kappa = " << kappa[si] << endl;
+                    forAll(solids[si].boundary(), pi)
+                    {
+                        if (solids[si].boundary()[pi].coupled())
+                        {
+                            refuse
+                            (
+                                "the coupled patch " + solids[si].boundary()[pi].name() + " of solid "
+                              + names[si] + " (cyclic and processor patches in solids)"
+                            );
+                        }
+                    }
+                }
+                nSolidCells = off - nC;
+
+                // interfaces, matched by face centre (conjugateEnergy::matchInterfaces)
+                forAll(solids, si)
+                {
+                    const word sName = solids[si].name();
+                    const label fp = mesh.boundary().findIndex(regionName + "_to_" + sName);
+                    const label sp = solids[si].boundary().findIndex(sName + "_to_" + regionName);
+                    if (fp < 0 || sp < 0) continue;
+                    const vectorField& cf = mesh.boundary()[fp].Cf();
+                    const vectorField& cs = solids[si].boundary()[sp].Cf();
+                    if (cf.size() != cs.size())
+                    {
+                        FatalErrorInFunction << "interface " << regionName << "_to_" << sName
+                            << " has " << cf.size() << " faces but its other side has "
+                            << cs.size() << "; the conjugate solve needs a conformal interface"
+                            << exit(FatalError);
+                    }
+                    auto order = [](const vectorField& c)
+                    {
+                        std::vector<label> idx(c.size());
+                        for (label i = 0; i < c.size(); i++) idx[i] = i;
+                        std::sort
+                        (
+                            idx.begin(), idx.end(),
+                            [&](label a, label b)
+                            {
+                                const scalar tol = 1e-9;
+                                if (std::abs(c[a].x() - c[b].x()) > tol) return c[a].x() < c[b].x();
+                                if (std::abs(c[a].y() - c[b].y()) > tol) return c[a].y() < c[b].y();
+                                return c[a].z() < c[b].z();
+                            }
+                        );
+                        return idx;
+                    };
+                    const std::vector<label> of = order(cf);
+                    const std::vector<label> os = order(cs);
+                    const scalar span = mag(max(cf) - min(cf));
+                    const fvPatch& pF = mesh.boundary()[fp];
+                    const fvPatch& pS = solids[si].boundary()[sp];
+                    for (label i = 0; i < cf.size(); i++)
+                    {
+                        if (mag(cf[of[i]] - cs[os[i]]) > 1e-6*max(span, small))
+                        {
+                            FatalErrorInFunction << "interface faces do not match at "
+                                << cf[of[i]] << " / " << cs[os[i]]
+                                << "; the conjugate solve needs a conformal interface"
+                                << exit(FatalError);
+                        }
+                        ifPair q;
+                        q.s = si;
+                        q.sp = sp;
+                        q.sf = os[i];
+                        ifPairs.append(q);
+                        eIfB.push_back(int(pF.start() - nF + of[i]));
+                        eIfS.push_back(int(solidOffset[si] + pS.faceCells()[os[i]]));
+                        eIfHS.push_back(kappa[si]*pS.deltaCoeffs()[os[i]]);
+                    }
+                    fluidIfPatch.push_back(int(fp));
+                    Info<< "Conjugate interface " << regionName << " <-> " << sName << ": "
+                        << cf.size() << " matched faces" << endl;
+                }
+
+                // the solids' matrices; recomputed every iteration if the
+                // correction or a boundary coefficient depends on T
+                sDiag.assign(nSolidCells, 0);
+                sSrc.assign(nSolidCells, 0);
+                std::vector<double> sUp;
+                std::vector<int> sOwn, sNei;
+                forAll(solids, si)
+                {
+                    const fvMesh& sm = solids[si];
+                    solidMatrix(si, sDiag, sSrc, &sUp);
+                    const labelUList& l = sm.lduAddr().lowerAddr();
+                    const labelUList& u = sm.lduAddr().upperAddr();
+                    forAll(l, f)
+                    {
+                        sOwn.push_back(int(solidOffset[si] + l[f]));
+                        sNei.push_back(int(solidOffset[si] + u[f]));
+                    }
+                    if (max(mag(sm.nonOrthCorrectionVectors().primitiveField())) > 1e-12)
+                    {
+                        solidDynamic = true;
+                    }
+                    forAll(sm.boundary(), pi)
+                    {
+                        bool isIf = false;
+                        for (const ifPair& q : ifPairs) isIf = isIf || (q.s == si && q.sp == pi);
+                        const word t = Ts[si].boundaryField()[pi].type();
+                        if
+                        (
+                            !isIf && t != "fixedValue" && t != "zeroGradient" && t != "fixedGradient"
+                         && t != "symmetry" && t != "symmetryPlane" && t != "empty"
+                        )
+                        {
+                            solidDynamic = true;
+                        }
+                    }
+                }
+                ectl.nSolidCells = int(nSolidCells);
+                ectl.nSolidFaces = int(sOwn.size());
+                ectl.sOwn = sOwn.data();
+                ectl.sNei = sNei.data();
+                ectl.sUpper = sUp.data();
+                ectl.sDiag = sDiag.data();
+                ectl.sSource = sSrc.data();
+                hTs.resize(nSolidCells);
+                {
+                    label k = 0;
+                    forAll(Ts, si) forAll(Ts[si], c) hTs[k++] = Ts[si][c];
+                }
+                ectl.Ts = hTs.data();
+                ectl.nInterface = int(eIfB.size());
+                ectl.ifB = eIfB.data();
+                ectl.ifS = eIfS.data();
+                ectl.ifHS = eIfHS.data();
+                // pointers into these must stay valid for gsEnergyInit only
+                std::vector<int> keepOwn(std::move(sOwn)), keepNei(std::move(sNei));
+                std::vector<double> keepUp(std::move(sUp));
+                ectl.sOwn = keepOwn.data();
+                ectl.sNei = keepNei.data();
+                ectl.sUpper = keepUp.data();
+
+                // the T boundary codes need the interface patches; done below
+                std::vector<int> bT(nB, GSE_ZERO_GRADIENT);
+                std::vector<double> bRef(nB, 0), Tb(nB, 0), Tc(nC);
+                forAll(mesh.boundary(), pi)
+                {
+                    const label b0 = mesh.boundary()[pi].start() - nF;
+                    const fvPatchScalarField& pT = T.boundaryField()[pi];
+                    const bool isIf =
+                        std::find(fluidIfPatch.begin(), fluidIfPatch.end(), int(pi)) != fluidIfPatch.end();
+                    forAll(pT, i) Tb[b0 + i] = pT[i];
+                    if (isIf)
+                    {
+                        forAll(pT, i) bT[b0 + i] = GSE_INTERFACE;
+                        continue;
+                    }
+                    const word t = pT.type();
+                    int code = -1;
+                    if (t == "fixedValue") code = GSE_FIXED_VALUE;
+                    else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")
+                        code = GSE_ZERO_GRADIENT;
+                    else if (t == "inletOutlet") code = GSE_INLET_OUTLET;
+                    else if (t == "fixedGradient") code = GSE_FIXED_GRADIENT;
+                    else
+                    {
+                        refuse("the boundary condition " + t + " on T at patch " + mesh.boundary()[pi].name());
+                    }
+                    forAll(pT, i)
+                    {
+                        bT[b0 + i] = code;
+                        if (code == GSE_FIXED_VALUE) bRef[b0 + i] = pT[i];
+                        else if (code == GSE_INLET_OUTLET)
+                            bRef[b0 + i] = refCast<const mixedFvPatchScalarField>(pT).refValue()[i];
+                        else if (code == GSE_FIXED_GRADIENT)
+                            bRef[b0 + i] = refCast<const fixedGradientFvPatchScalarField>(pT).gradient()[i];
+                    }
+                }
+                forAll(T, c) Tc[c] = T[c];
+                ectl.bTType = bT.data();
+                ectl.bTRef = bRef.data();
+                ectl.T = Tc.data();
+                ectl.Tb = Tb.data();
+                if (gsEnergyInit(gs, &ectl))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+            }
+            else
+            {
+                std::vector<int> bT(nB, GSE_ZERO_GRADIENT);
+                std::vector<double> bRef(nB, 0), Tb(nB, 0), Tc(nC);
+                forAll(mesh.boundary(), pi)
+                {
+                    const label b0 = mesh.boundary()[pi].start() - nF;
+                    const fvPatchScalarField& pT = T.boundaryField()[pi];
+                    forAll(pT, i) Tb[b0 + i] = pT[i];
+                    const word t = pT.type();
+                    int code = -1;
+                    if (t == "fixedValue") code = GSE_FIXED_VALUE;
+                    else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")
+                        code = GSE_ZERO_GRADIENT;
+                    else if (t == "inletOutlet") code = GSE_INLET_OUTLET;
+                    else if (t == "fixedGradient") code = GSE_FIXED_GRADIENT;
+                    else
+                    {
+                        refuse("the boundary condition " + t + " on T at patch " + mesh.boundary()[pi].name());
+                    }
+                    forAll(pT, i)
+                    {
+                        bT[b0 + i] = code;
+                        if (code == GSE_FIXED_VALUE) bRef[b0 + i] = pT[i];
+                        else if (code == GSE_INLET_OUTLET)
+                            bRef[b0 + i] = refCast<const mixedFvPatchScalarField>(pT).refValue()[i];
+                        else if (code == GSE_FIXED_GRADIENT)
+                            bRef[b0 + i] = refCast<const fixedGradientFvPatchScalarField>(pT).gradient()[i];
+                    }
+                }
+                forAll(T, c) Tc[c] = T[c];
+                ectl.bTType = bT.data();
+                ectl.bTRef = bRef.data();
+                ectl.T = Tc.data();
+                ectl.Tb = Tb.data();
+                if (gsEnergyInit(gs, &ectl))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+            }
+
+            hT.resize(nC);
+            hTb.resize(nB);
+            hTs.resize(nSolidCells);
+            hTw.resize(eIfB.size());
+            unpackEnergy = [&]()
+            {
+                pullEnergy();
+                volScalarField& T = TPtr();
+                forAll(T, c) T[c] = hT[c];
+                for (const int pi : fluidIfPatch)
+                {
+                    const label b0 = mesh.boundary()[pi].start() - nF;
+                    scalarField v(mesh.boundary()[pi].size());
+                    forAll(v, i) v[i] = hTb[b0 + i];
+                    T.boundaryFieldRef()[pi] == v;
+                }
+                T.correctBoundaryConditions();
+            };
+            Info<< "Energy on the GPU: T with Pr " << Pr << ", Prt " << Prt
+                << ", rhoCp " << ectl.rhoCp << ", div(phi,T) "
+                << (ectl.bounded ? "bounded " : "")
+                << (ectl.divScheme == 0 ? "upwind" : ectl.divScheme == 1 ? "linearUpwind" : "linear")
+                << ", laplacian " << (ectl.nonOrthCorrection ? "corrected" : "uncorrected")
+                << "; AmgX (PBiCGStab, AMG " << (ectl.smoother ? "DILU" : "GS") << ") to "
+                << ectl.tolerance;
+            if (ectl.relTol > 0) Info<< ", relTol " << ectl.relTol;
+            if (ectl.relax > 0) Info<< ", relaxation " << ectl.relax;
+            if (conjugate)
+            {
+                Info<< "; conjugate: " << nC + nSolidCells << " cells in one system ("
+                    << solids.size() << " solid region(s), " << eIfB.size() << " interface faces"
+                    << (solidDynamic ? ", solid rows rebuilt every iteration" : "") << ")";
+            }
+            Info<< endl;
+        }
         Info<< "\nStarting coupled iteration loop\n" << endl;
         const char* cname[4] = {"Ux", "Uy", "Uz", "p"};
         const bool timing = coupledDict.lookupOrDefault<bool>("timing", false);
@@ -1418,7 +1945,7 @@ int main(int argc, char *argv[])
         bool converged = false;
         scalar cumulativeContErr = 0;
         // k and epsilon residuals of the previous iteration (-1: not yet)
-        scalar kPrev = -1, epsPrev = -1;
+        scalar kPrev = -1, epsPrev = -1, TPrev = -1;
 
         while (iter < nOuterIterations)
         {
@@ -1443,6 +1970,7 @@ int main(int argc, char *argv[])
              && rep.res0[3] < resP;
             if (resK > 0 && kPrev >= resK) converged = false;
             if (resEps > 0 && epsPrev >= resEps) converged = false;
+            if (resT > 0 && TPrev >= resT) converged = false;
 
             if (converged)
             {
@@ -1472,6 +2000,7 @@ int main(int argc, char *argv[])
                 Info<< nl << "COUPLED solution converged in " << iter
                     << " iterations" << nl << endl;
                 unpack();
+                unpackEnergy();
                 runTime.writeNow();
                 runTime.functionObjects().execute();
                 Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
@@ -1569,6 +2098,35 @@ int main(int argc, char *argv[])
                 kPrev = trep.kInitial;
                 epsPrev = trep.epsInitial;
             }
+            gsEnergyReport erep;
+            std::memset(&erep, 0, sizeof(erep));
+            if (solveEnergy)
+            {
+                if (solidDynamic)
+                {
+                    pullEnergy();
+                    forAll(solids, si) solidMatrix(si, sDiag, sSrc, nullptr);
+                    if (gsEnergySetSolid(gs, sDiag.data(), sSrc.data()))
+                    {
+                        FatalErrorInFunction << gsLastError() << exit(FatalError);
+                    }
+                }
+                if (gsEnergySolve(gs, &erep))
+                {
+                    FatalErrorInFunction << gsLastError() << exit(FatalError);
+                }
+                energySolved = true;
+                const word eName(solids.size() ? "AmgXConjugate" : "AmgX");
+                Residuals<scalar>::append
+                (
+                    mesh,
+                    SolverPerformance<scalar>(eName, "T", erep.res0, erep.res1, erep.iters, false, false)
+                );
+                Info<< eName << ":  Solving for T, Initial residual = " << erep.res0
+                    << ", Final residual = " << erep.res1
+                    << ", No Iterations " << erep.iters << endl;
+                TPrev = erep.res0;
+            }
             if (timing)
             {
                 Info<< "timing: assemble " << rep.tAssemble
@@ -1577,6 +2135,7 @@ int main(int argc, char *argv[])
                     << " solve " << rep.tSolve
                     << " flux+residuals " << rep.tFlux;
                 if (ctl.turbulence) Info<< " turbulence " << rep.tTurbulence;
+                if (solveEnergy) Info<< " energy " << erep.tAssemble << " + " << erep.tSolve;
                 Info<< endl;
             }
 
@@ -1584,6 +2143,7 @@ int main(int argc, char *argv[])
             if (last || runTime.writeTime() || !runTime.functionObjects().empty())
             {
                 unpack();
+                unpackEnergy();
             }
             if (last)
             {
@@ -1606,6 +2166,7 @@ int main(int argc, char *argv[])
             if (iter == 0)
             {
                 unpack();
+                unpackEnergy();
                 runTime.writeNow();
             }
         }

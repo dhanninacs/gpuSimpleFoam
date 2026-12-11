@@ -1877,6 +1877,8 @@ __global__ void kNutB
 
 // ---------------------------------------------------------------- the solver
 
+namespace gse { struct State; }
+
 struct gsSolverImpl
 {
     gsControls ctl;
@@ -1936,6 +1938,8 @@ struct gsSolverImpl
     bool uploaded;
     //- the coupled p-U state (gsCoupledInit), NULL in SIMPLE mode
     struct gscState* coupled = nullptr;
+    //- the energy / conjugate state (gsEnergyInit), NULL without solveEnergy
+    gse::State* energy = nullptr;
 
     std::vector<void*> allocs;
 
@@ -2620,14 +2624,20 @@ __device__ inline double laggedRC(const DMesh& m, const double* Df, const double
     return Df[f]*g;
 }
 
-//- Df (grad p_P . Seff) on boundary face b
+//- Df (grad p_P . Seff) on boundary face b, Seff = |Sf| deltaCoeffs
+//  fvPatch::delta(), which on a non-coupled patch is the patch-normal part
+//  n (n . (Cf - C)) (not Cf - C: they differ on non-orthogonal faces)
 __device__ inline double laggedRCB(const DMesh& m, const double* DfB, const double* gp, const int b)
 {
     const int c = m.bCell[b];
     const double sc = m.bMagSf[b]*m.bDelta[b];
-    double g = 0;
-    for (int j = 0; j < 3; j++) g += gp[3*c+j]*sc*m.bD[3*b+j];
-    return DfB[b]*g;
+    double gn = 0, dn = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        gn += gp[3*c+j]*m.bSf[3*b+j];
+        dn += m.bD[3*b+j]*m.bSf[3*b+j];
+    }
+    return DfB[b]*sc*gn*dn/(m.bMagSf[b]*m.bMagSf[b]);
 }
 
 //- One block row per cell: the diagonal block, the off-diagonal block of
@@ -2976,6 +2986,8 @@ void gscDestroy(gscState* c)
 
 
 // ---------------------------------------------------------------- C interface
+
+#include "gsEnergy.cuh"
 
 extern "C" {
 
@@ -4083,9 +4095,95 @@ int gsCoupledSolve(gsSolver sp, gsCoupledReport* rep, gsReport* turb)
 }
 
 
+int gsEnergyInit(gsSolver sp, const gsEnergyControls* ctrl)
+{
+    try
+    {
+        if (!sp->coupled)
+        {
+            throw std::string("gsEnergyInit before gsCoupledInit");
+        }
+        gseInit(*sp, *ctrl);
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsEnergySolve(gsSolver sp, gsEnergyReport* rep)
+{
+    try
+    {
+        if (!sp->energy)
+        {
+            throw std::string("gsEnergySolve before gsEnergyInit");
+        }
+        gseSolve(*sp, *rep);
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsEnergySetSolid(gsSolver sp, const double* sDiag, const double* sSource)
+{
+    try
+    {
+        gse::State* e = sp->energy;
+        if (!e)
+        {
+            throw std::string("gsEnergySetSolid before gsEnergyInit");
+        }
+        if (e->nS)
+        {
+            GS_CUDA(cudaMemcpy(e->sDiag, sDiag, e->nS*sizeof(double), cudaMemcpyHostToDevice));
+            GS_CUDA(cudaMemcpy(e->sSrc, sSource, e->nS*sizeof(double), cudaMemcpyHostToDevice));
+        }
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsEnergyGetFields(gsSolver sp, double* T, double* Tb, double* Ts, double* Tw)
+{
+    try
+    {
+        gse::State* e = sp->energy;
+        if (!e)
+        {
+            throw std::string("gsEnergyGetFields before gsEnergyInit");
+        }
+        if (T && e->nF) GS_CUDA(cudaMemcpy(T, e->x, e->nF*sizeof(double), cudaMemcpyDeviceToHost));
+        if (Tb && e->nB) GS_CUDA(cudaMemcpy(Tb, e->Tb, e->nB*sizeof(double), cudaMemcpyDeviceToHost));
+        if (Ts && e->nS) GS_CUDA(cudaMemcpy(Ts, e->x + e->nF, e->nS*sizeof(double), cudaMemcpyDeviceToHost));
+        if (Tw && e->nI) GS_CUDA(cudaMemcpy(Tw, e->ifTw, e->nI*sizeof(double), cudaMemcpyDeviceToHost));
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
 void gsDestroy(gsSolver s)
 {
     if (!s) return;
+    delete s->energy;
     gscDestroy(s->coupled);
     delete s->amg;
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);

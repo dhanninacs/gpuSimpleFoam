@@ -1,0 +1,18 @@
+#!/bin/sh
+cd ${0%/*} || exit 1    # Run from this directory
+
+# Source tutorial run functions
+. $WM_PROJECT_DIR/bin/tools/RunFunctions
+
+# A laminar channel over a solid slab heated from below: the fluid and solid
+# temperatures are solved as one system on the GPU (COUPLED solveEnergy with
+# solidRegions in system/fluid/fvSolution)
+runApplication blockMesh
+runApplication topoSet
+runApplication splitMeshRegions -cellZones solid -defaultRegion fluid -overwrite -noFields
+cp constant/fluid.orig/* constant/fluid/
+cp constant/solid.orig/* constant/solid/
+
+runApplication gpuSimpleFoam -region fluid
+
+#------------------------------------------------------------------------------
