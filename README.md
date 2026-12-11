@@ -218,7 +218,8 @@ coupledSimpleFoam case runs unchanged with `gpuSimpleFoam` in place of `coupledS
     on the coarsest level;
   - restarted GCR in double outside it, solving for the correction to the start value so that
     tight tolerances stay reachable late in a run;
-  - a new hierarchy every solve;
+  - a new hierarchy every 30 solves (`gpuAMGSetupInterval`), with only the new matrix's values
+    taken in between; a solve that fails on a reused hierarchy is repeated on a new one first;
   - when the pressure level is pinned, the pin row keeps the cell's own pressure diagonal instead
     of 1 (the same solution; a 1 among entries of 1e-6 spoiled the float coarse levels).
 - **Fallback to block AmgX:** a gpuAMG solve that does not converge or stalls is repeated with
@@ -264,9 +265,10 @@ faster AmgX smoother here. Linear solves: their wall time summed over the run, i
   roughly a quarter of the time per iteration.
 - **The final fields agree to the solve tolerance:** 2e-9 to 4e-6 of their range on the cavity,
   1e-10 on the duct.
-- **Setup is now a large share at 1M cells:** 0.27 s of hierarchy setup against a 0.39 s solve per
-  outer iteration on the cavity, as the hierarchy is rebuilt every solve. Keeping it between
-  solves is the next step.
+- These runs built a new hierarchy every solve. Reusing it for 30 solves (the default since)
+  took the cavity at 1M cells from 14 s to 11 s (setup 2.7 s to 0.7 s) and the duct at 265k
+  cells from 41 s to 31 s (setup 11.5 s to 2.0 s), with the same iterations and the fields equal
+  to 5e-11 of their range.
 - Against coupledSimpleFoam's own AmgX backend (CPU assembly), the cavity runs took 18.4 s at
   262k cells and 60.4 s at 1M in the previous benchmark.
 - These runs shared the machine with an unrelated job using the CPU (load average 8.7), which

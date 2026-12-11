@@ -246,6 +246,8 @@ typedef struct
     int pinCell;            /* cell whose p is set (-1: a fixedValue p patch) */
     double pinValue;
     int solver;             /* 0 block AmgX, 1 gpuAMG (block AMG + GCR) */
+    int setupInterval;      /* gpuAMG: a new hierarchy every n solves, new values
+                               only in between (<= 0: the default) */
     double relTol;          /* relative tolerance: |b - A x| <= relTol |b - A x0| (L2) */
     int maxIter;
     int smoother;           /* 0 MULTICOLOR_GS, 1 MULTICOLOR_DILU */

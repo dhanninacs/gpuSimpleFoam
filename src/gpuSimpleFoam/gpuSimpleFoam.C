@@ -867,7 +867,7 @@ int main(int argc, char *argv[])
         {
             "nOuterIterations", "linearSolver", "residualControl", "pRefCell",
             "pRefValue", "relTol", "maxLinearIter", "amgxSmoother", "amgxFallback",
-            "amgxConfig", "residualFloor", "timing", "transient", "pseudoTransient",
+            "amgxConfig", "residualFloor", "timing", "gpuAMGSetupInterval", "transient", "pseudoTransient",
             "solveEnergy", "solidRegions", "rhieChowFactor", "amgxPrecision",
             "adaptiveTolerance", "pcReuseInterval", "amgxReuse", "relTolReduction",
             "limitMagImplicit", "limitMagGain", "amgxVerbose"
@@ -928,6 +928,7 @@ int main(int argc, char *argv[])
         {
             const word ls(coupledDict.lookupOrDefault<word>("linearSolver", "gpuAMG"));
             cctl.solver = ls == "AmgX" ? 0 : 1;
+            cctl.setupInterval = coupledDict.lookupOrDefault<label>("gpuAMGSetupInterval", 0);
             if (ls != "AmgX" && ls != "gpuAMG")
             {
                 notice
@@ -986,7 +987,9 @@ int main(int argc, char *argv[])
         const std::string smText
         (
             cctl.solver == 1
-          ? "gpuAMG (block AMG, GCR); block AmgX (" + amgxText + ") if a solve fails"
+          ? "gpuAMG (block AMG, GCR, a new hierarchy every "
+          + std::string(cctl.setupInterval > 0 ? Foam::name(cctl.setupInterval).c_str() : "30")
+          + " solves); block AmgX (" + amgxText + ") if a solve fails"
           : "block AmgX (" + amgxText + ")"
         );
         const std::string levelText

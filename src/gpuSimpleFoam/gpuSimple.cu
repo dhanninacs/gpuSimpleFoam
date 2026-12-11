@@ -2404,12 +2404,21 @@ struct gscState
     int nSolve = 0;
     bool useBlockAmg = false;
     gsbamg::Solver* bamg = nullptr;
+    int bamgAge = 0;            // solves since the hierarchy was built
 };
 
 namespace
 {
 
 const int gscAcc = 20;
+
+// gpuAMG's default hierarchy age in solves (GS_BAMG_SETUP_INTERVAL overrides it,
+// for measurement)
+static int gscDefaultSetupInterval()
+{
+    const char* e = std::getenv("GS_BAMG_SETUP_INTERVAL");
+    return e && std::atoi(e) > 0 ? std::atoi(e) : 30;
+}
 
 //- The warp's sum of each of N values, atomically added to acc[0..N-1]
 //  (every lane of the warp must call it)
@@ -3833,12 +3842,32 @@ int gsCoupledSolve(gsSolver sp, gsCoupledReport* rep, gsReport* turb)
         if (c.useBlockAmg)
         {
             rep->solver = 1;
-            if (!c.bamg) c.bamg = new gsbamg::Solver();
             GS_CUDA(cudaDeviceSynchronize());
-            c.bamg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, c.bv);
+            const int every = c.ctl.setupInterval > 0 ? c.ctl.setupInterval : gscDefaultSetupInterval();
+            if (!c.bamg || c.bamgAge >= every)
+            {
+                if (!c.bamg) c.bamg = new gsbamg::Solver();
+                c.bamg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, c.bv);
+                c.bamgAge = 0;
+            }
+            else
+            {
+                // the same aggregates, the new matrix's values
+                c.bamg->refresh();
+            }
+            c.bamgAge++;
             t1 = clock::now();
             GS_CUDA(cudaMemcpy(c.x, c.x0, size_t(m.nC)*4*sizeof(double), cudaMemcpyDeviceToDevice));
-            const gsbamg::Result r = c.bamg->solve(c.rhs, c.x, c.ctl.relTol, c.ctl.maxIter);
+            gsbamg::Result r = c.bamg->solve(c.rhs, c.x, c.ctl.relTol, c.ctl.maxIter);
+            if ((!r.converged || !r.finite) && c.bamgAge > 1)
+            {
+                // the reused hierarchy may have aged: a new one before AmgX
+                GS_CUDA(cudaStreamSynchronize(c.bamg->stream()));
+                c.bamg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, c.bv);
+                c.bamgAge = 1;
+                GS_CUDA(cudaMemcpy(c.x, c.x0, size_t(m.nC)*4*sizeof(double), cudaMemcpyDeviceToDevice));
+                r = c.bamg->solve(c.rhs, c.x, c.ctl.relTol, c.ctl.maxIter);
+            }
             GS_CUDA(cudaStreamSynchronize(c.bamg->stream()));
             if (r.converged && r.finite && gscNonFinite(s, c, c.x) == 0)
             {
