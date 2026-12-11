@@ -1889,6 +1889,8 @@ struct gsSolverImpl
     int lastPassIters = 0;
     int refPassIters = 0;
     bool uploaded;
+    //- the coupled p-U state (gsCoupledInit), NULL in SIMPLE mode
+    struct gscState* coupled = nullptr;
 
     std::vector<void*> allocs;
 
@@ -2358,6 +2360,553 @@ struct gsaMatrixImpl
         return r.finite ? 0 : 2;
     }
 };
+
+
+// ------------------------------------------------------------- coupled p-U
+//
+// coupledSimpleFoam's outer iteration, resident on the GPU.  The momentum
+// matrix is gpuSimpleFoam's own (the same kernels as the SIMPLE predictor,
+// unrelaxed); this part adds coupledSimpleFoam's block system around it:
+//
+//   row u_k:  aP_k u_k + sum_N a_N u_N,k + sum_f Sf_k (w p_P + (1-w) p_N) = b_k
+//   row p:    sum_f [Sf . (w u_P + (1-w) u_N) - Cf (p_N - p_P)]
+//                 = -sum_f Df (interpolate(grad p) . Seff)
+//
+// with Df = interpolate(V/cmptAv(aP)), Cf = Df |Sf| nonOrthDeltaCoeffs and
+// Seff = |Sf| nonOrthDeltaCoeffs (C_N - C_P), the boundary terms from each
+// condition's value and gradient coefficients, and the flux rebuilt after the
+// solve from the same Df and lagged gradient, so div(phi) = 0 to the solver
+// tolerance.  The 4x4 blocks use the pressure matrix's CSR pattern (one block
+// per cell and per face side); each cell's thread writes its own block row,
+// so the assembly needs no atomics.
+
+struct gscState
+{
+    gsCoupledControls ctl;
+    std::string userConfig;
+    int smoother = 0;
+    bool fellBack = false;
+    //- Df on internal and boundary faces; U's boundary value coefficients
+    double *Df = nullptr, *DfB = nullptr, *uic = nullptr, *ubc = nullptr;
+    //- block values (16 per CSR entry, row-major), right-hand side, the
+    //  solution before and after the solve (4 per cell)
+    double *bv = nullptr, *rhs = nullptr, *x0 = nullptr, *x = nullptr;
+    //- reductions: [0..3] sums of x, [4..11] residual numerators and
+    //  denominators, [12..14] continuity, [15] its max (as bits), [16] count
+    double* acc = nullptr;
+    AMGX_matrix_handle A = nullptr;
+    AMGX_vector_handle vb = nullptr, vx = nullptr;
+    AMGX_config_handle cfg = nullptr;
+    AMGX_solver_handle slv = nullptr;
+    bool uploaded = false;
+    bool assembled = false;
+};
+
+namespace
+{
+
+const int gscAcc = 20;
+
+//- The warp's sum of each of N values, atomically added to acc[0..N-1]
+//  (every lane of the warp must call it)
+template<int N>
+__device__ inline void warpAddN(const double (&v)[N], double* acc)
+{
+    for (int i = 0; i < N; i++)
+    {
+        const double a = warpSum(v[i]);
+        if ((threadIdx.x & 31) == 0 && a != 0)
+        {
+            atomicAdd(acc + i, a);
+        }
+    }
+}
+
+const char* const gscDefaultConfig =
+    "config_version=2, exception_handling=1, "
+    "solver(main)=PBICGSTAB, "
+    "main:convergence=RELATIVE_INI_CORE, main:norm=L2, "
+    "main:monitor_residual=1, main:print_solve_stats=0, "
+    "main:obtain_timings=0, "
+    "main:preconditioner(amg)=AMG, "
+    "amg:algorithm=AGGREGATION, amg:selector=SIZE_2, "
+    "@SMOOTHER@, amg:max_iters=1, "
+    "amg:cycle=V, amg:max_levels=50, "
+    "amg:coarse_solver=DENSE_LU_SOLVER, amg:dense_lu_num_rows=64, "
+    "amg:min_coarse_rows=32, amg:print_grid_stats=0";
+
+std::string gscConfig(const gscState& c)
+{
+    std::string base;
+    if (!c.userConfig.empty())
+    {
+        base = c.userConfig;
+    }
+    else
+    {
+        base = gscDefaultConfig;
+        const char* sm =
+            c.smoother == 1
+          ? "amg:smoother(sm)=MULTICOLOR_DILU, sm:relaxation_factor=1.0, "
+            "amg:presweeps=1, amg:postsweeps=1"
+          : "amg:smoother(sm)=MULTICOLOR_GS, sm:relaxation_factor=0.9, "
+            "amg:presweeps=2, amg:postsweeps=2";
+        base.replace(base.find("@SMOOTHER@"), 10, sm);
+    }
+    std::ostringstream full;
+    full.precision(6);
+    full << base << ", main:tolerance=" << c.ctl.relTol
+         << ", main:max_iters=" << c.ctl.maxIter;
+    return full.str();
+}
+
+//- Df on internal faces: interpolate(rAU)
+__global__ void kCFaceDf(const DMesh m, const double* rAU, double* Df)
+{
+    const int f = blockIdx.x*blockDim.x + threadIdx.x;
+    if (f >= m.nF) return;
+    const double wf = m.w[f];
+    Df[f] = wf*rAU[m.own[f]] + (1.0 - wf)*rAU[m.nei[f]];
+}
+
+//- Boundary faces: Df (rAU is zero-gradient there) and U's
+//  valueInternalCoeffs/valueBoundaryCoeffs at patch weight 1
+__global__ void kCBound
+(
+    const DMesh m, const double* phiB, const double* U, const double* Ub,
+    const double* rAU, double* DfB, double* uic, double* ubc
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const int c = m.bCell[b];
+    DfB[b] = rAU[c];
+    const double* ub = Ub + 3*b;
+    switch (m.bUType[b])
+    {
+        case GS_FIXED_VALUE:
+            for (int j = 0; j < 3; j++)
+            {
+                uic[3*b+j] = 0;
+                ubc[3*b+j] = ub[j];
+            }
+            break;
+        case GS_INLET_OUTLET:
+        {
+            const double vf = phiB[b] < 0 ? 1.0 : 0.0;
+            for (int j = 0; j < 3; j++)
+            {
+                uic[3*b+j] = 1.0 - vf;
+                ubc[3*b+j] = vf*m.bURef[3*b+j];
+            }
+            break;
+        }
+        case GS_SYMMETRY:
+        {
+            // basicSymmetry: 1 - |n| componentwise (the continuity row and
+            // the flux do not use it: the face carries no flux)
+            const double* uc = U + 3*c;
+            for (int j = 0; j < 3; j++)
+            {
+                const double vic = 1.0 - fabs(m.bSf[3*b+j]/m.bMagSf[b]);
+                uic[3*b+j] = vic;
+                ubc[3*b+j] = ub[j] - vic*uc[j];
+            }
+            break;
+        }
+        default:
+            for (int j = 0; j < 3; j++)
+            {
+                uic[3*b+j] = 1;
+                ubc[3*b+j] = 0;
+            }
+    }
+}
+
+//- p's value and gradient coefficients on a boundary face
+__device__ inline void pCoeffs
+(
+    const DMesh& m, const int b, const double* pb,
+    double& vic, double& vbc, double& gic, double& gbc
+)
+{
+    if (m.bPType[b] == GS_FIXED_VALUE)
+    {
+        vic = 0;
+        vbc = pb[b];
+        gic = -m.bDelta[b];
+        gbc = m.bDelta[b]*pb[b];
+    }
+    else
+    {
+        vic = 1;
+        vbc = 0;
+        gic = 0;
+        gbc = 0;
+    }
+}
+
+//- Df (interpolate(grad p) . Seff) on internal face f
+__device__ inline double laggedRC(const DMesh& m, const double* Df, const double* gp, const int f)
+{
+    const int o = m.own[f], n = m.nei[f];
+    const double wf = m.w[f];
+    const double sc = m.magSf[f]*m.nodc[f];
+    double g = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        const double gpf = wf*gp[3*o+j] + (1.0 - wf)*gp[3*n+j];
+        g += gpf*sc*(m.dO[3*f+j] - m.dN[3*f+j]);
+    }
+    return Df[f]*g;
+}
+
+//- Df (grad p_P . Seff) on boundary face b
+__device__ inline double laggedRCB(const DMesh& m, const double* DfB, const double* gp, const int b)
+{
+    const int c = m.bCell[b];
+    const double sc = m.bMagSf[b]*m.bDelta[b];
+    double g = 0;
+    for (int j = 0; j < 3; j++) g += gp[3*c+j]*sc*m.bD[3*b+j];
+    return DfB[b]*g;
+}
+
+//- One block row per cell: the diagonal block, the off-diagonal block of
+//  each face (upper for an owned face, lower for a neighbour face) and the
+//  right-hand side
+__global__ void kCAssemble
+(
+    const DMesh m, const UCoeffs u, const double* Df, const double* DfB,
+    const double* uic, const double* ubc, const double* gp, const double* pb,
+    const int* upPos, const int* loPos, const int* diagPos,
+    const int pinCell, const double pinValue, double* bv, double* rhs
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const bool pin = c == pinCell;
+    double d[16];
+    for (int i = 0; i < 16; i++) d[i] = 0;
+    double r[4];
+    for (int k = 0; k < 3; k++)
+    {
+        d[5*k] = u.Dk[3*c+k];
+        r[k] = u.B[3*c+k];
+    }
+    r[3] = 0;
+
+    for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+    {
+        const int e = m.cfFace[q];
+        const bool owner = e >= 0;
+        const int f = owner ? e : ~e;
+        const double wf = m.w[f];
+        const double* S = m.Sf + 3*f;
+        const double Cf = Df[f]*m.magSf[f]*m.nodc[f];
+        const double gl = laggedRC(m, Df, gp, f);
+        double off[16];
+        for (int i = 0; i < 16; i++) off[i] = 0;
+        if (owner)
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                off[5*k] = u.upper[f];
+                off[4*k+3] = S[k]*(1.0 - wf);
+                off[12+k] = (1.0 - wf)*S[k];
+                d[4*k+3] += S[k]*wf;
+                d[12+k] += wf*S[k];
+            }
+            r[3] -= gl;
+        }
+        else
+        {
+            for (int k = 0; k < 3; k++)
+            {
+                off[5*k] = u.lower[f];
+                off[4*k+3] = -S[k]*wf;
+                off[12+k] = -wf*S[k];
+                d[4*k+3] -= S[k]*(1.0 - wf);
+                d[12+k] -= (1.0 - wf)*S[k];
+            }
+            r[3] += gl;
+        }
+        off[15] = -Cf;
+        d[15] += Cf;
+        if (pin)
+        {
+            off[12] = off[13] = off[14] = off[15] = 0;
+        }
+        double* ob = bv + 16*size_t(owner ? upPos[f] : loPos[f]);
+        for (int i = 0; i < 16; i++) ob[i] = off[i];
+    }
+
+    for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+    {
+        const int b = m.cbFace[q];
+        const double* S = m.bSf + 3*b;
+        const int t = m.bUType[b];
+        double pic, pbc, pgic, pgbc;
+        pCoeffs(m, b, pb, pic, pbc, pgic, pgbc);
+        // impermeable constraint faces carry no flux; the Rhie-Chow terms
+        // act only where U is not prescribed (zero gradient)
+        const bool zeroFlux = t == GS_SYMMETRY;
+        for (int k = 0; k < 3; k++)
+        {
+            d[4*k+3] += S[k]*pic;
+            r[k] -= S[k]*pbc;
+            if (!zeroFlux)
+            {
+                d[12+k] += S[k]*uic[3*b+k];
+                r[3] -= S[k]*ubc[3*b+k];
+            }
+        }
+        if (t == GS_ZERO_GRADIENT)
+        {
+            const double g = DfB[b]*m.bMagSf[b];
+            d[15] -= g*pgic;
+            r[3] += g*pgbc;
+            r[3] -= laggedRCB(m, DfB, gp, b);
+        }
+    }
+
+    if (pin)
+    {
+        d[12] = d[13] = d[14] = 0;
+        d[15] = 1;
+        r[3] = pinValue;
+    }
+    double* db = bv + 16*size_t(diagPos[c]);
+    for (int i = 0; i < 16; i++) db[i] = d[i];
+    for (int i = 0; i < 4; i++) rhs[4*c+i] = r[i];
+}
+
+__global__ void kCPack(const int n, const double* U, const double* p, double* x)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    for (int k = 0; k < 3; k++) x[4*c+k] = U[3*c+k];
+    x[4*c+3] = p[c];
+}
+
+__global__ void kCUnpack(const int n, const double* x, double* U, double* p)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n) return;
+    for (int k = 0; k < 3; k++) U[3*c+k] = x[4*c+k];
+    p[c] = x[4*c+3];
+}
+
+//- acc[0..3] += sum over cells of x per component; acc[16] += non-finite
+__global__ void kCSum4(const int n, const double* x, double* acc)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double v[4] = {0, 0, 0, 0};
+    double bad[1] = {0};
+    if (c < n)
+    {
+        for (int k = 0; k < 4; k++)
+        {
+            v[k] = x[4*c+k];
+            if (!isfinite(v[k])) bad[0] = 1;
+        }
+    }
+    warpAddN<4>(v, acc);
+    warpAddN<1>(bad, acc + 16);
+}
+
+//- coupledSimpleFoam's normalised residual of each block component:
+//  acc[4+k] += |b - A x|_k, acc[8+k] += |A x - A xRef|_k + |b - A xRef|_k
+//  with xRef the mean of x (sums in acc[0..3])
+__global__ void kCResidual
+(
+    const int n, const int* rowPtr, const int* colIdx, const double* bv,
+    const double* x, const double* rhs, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double v[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    if (c < n)
+    {
+        double xr[4];
+        for (int j = 0; j < 4; j++) xr[j] = acc[j]/n;
+        double y[4] = {0, 0, 0, 0}, yr[4] = {0, 0, 0, 0};
+        for (int q = rowPtr[c]; q < rowPtr[c+1]; q++)
+        {
+            const double* B = bv + 16*size_t(q);
+            const double* xc = x + 4*size_t(colIdx[q]);
+            for (int i = 0; i < 4; i++)
+            {
+                for (int j = 0; j < 4; j++)
+                {
+                    y[i] += B[4*i+j]*xc[j];
+                    yr[i] += B[4*i+j]*xr[j];
+                }
+            }
+        }
+        for (int i = 0; i < 4; i++)
+        {
+            const double b = rhs[4*c+i];
+            v[i] = fabs(b - y[i]);
+            v[4+i] = fabs(y[i] - yr[i]) + fabs(b - yr[i]);
+        }
+    }
+    warpAddN<8>(v, acc + 4);
+}
+
+//- The conservative coupled flux, internal faces
+__global__ void kCFlux
+(
+    const DMesh m, const double* Df, const double* gp, const double* U,
+    const double* p, double* phi
+)
+{
+    const int f = blockIdx.x*blockDim.x + threadIdx.x;
+    if (f >= m.nF) return;
+    const int o = m.own[f], n = m.nei[f];
+    const double wf = m.w[f];
+    double s = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        s += (wf*U[3*o+j] + (1.0 - wf)*U[3*n+j])*m.Sf[3*f+j];
+    }
+    phi[f] = s - Df[f]*m.magSf[f]*m.nodc[f]*(p[n] - p[o]) + laggedRC(m, Df, gp, f);
+}
+
+//- ... and boundary faces
+__global__ void kCBFlux
+(
+    const DMesh m, const double* DfB, const double* uic, const double* ubc,
+    const double* gp, const double* U, const double* p, const double* pb,
+    double* phiB
+)
+{
+    const int b = blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= m.nB) return;
+    const int t = m.bUType[b];
+    if (t == GS_SYMMETRY)
+    {
+        phiB[b] = 0;
+        return;
+    }
+    const int c = m.bCell[b];
+    double s = 0;
+    for (int j = 0; j < 3; j++)
+    {
+        s += m.bSf[3*b+j]*(uic[3*b+j]*U[3*c+j] + ubc[3*b+j]);
+    }
+    if (t == GS_ZERO_GRADIENT)
+    {
+        double pic, pbc, pgic, pgbc;
+        pCoeffs(m, b, pb, pic, pbc, pgic, pgbc);
+        s -= DfB[b]*m.bMagSf[b]*(pgic*p[c] + pgbc);
+        s += laggedRCB(m, DfB, gp, b);
+    }
+    phiB[b] = s;
+}
+
+//- coupledSimpleFoam's continuity check: acc[12] += |div phi|,
+//  acc[13] += div phi, acc[14] += |div phi| without the pinned cell,
+//  acc[17] += |phi| (each face once), acc[15] max |div phi| (as bits)
+__global__ void kCContinuity
+(
+    const DMesh m, const double* phi, const double* phiB, const int pinCell,
+    double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    double v[3] = {0, 0, 0};
+    double ref[1] = {0};
+    if (c < m.nC)
+    {
+        double net = 0;
+        for (int q = m.cfStart[c]; q < m.cfStart[c+1]; q++)
+        {
+            const int e = m.cfFace[q];
+            if (e >= 0)
+            {
+                net += phi[e];
+                ref[0] += fabs(phi[e]);
+            }
+            else
+            {
+                net -= phi[~e];
+            }
+        }
+        for (int q = m.cbStart[c]; q < m.cbStart[c+1]; q++)
+        {
+            const double pf = phiB[m.cbFace[q]];
+            net += pf;
+            ref[0] += fabs(pf);
+        }
+        v[0] = fabs(net);
+        v[1] = net;
+        v[2] = c == pinCell ? 0.0 : fabs(net);
+        atomicMax
+        (
+            reinterpret_cast<unsigned long long*>(acc + 15),
+            static_cast<unsigned long long>(__double_as_longlong(fabs(net)))
+        );
+    }
+    warpAddN<3>(v, acc + 12);
+    warpAddN<1>(ref, acc + 17);
+}
+
+void gscRebuildSolver(gsSolverImpl& s, gscState& c)
+{
+    if (c.slv)
+    {
+        AMGX_solver_destroy(c.slv);
+        c.slv = nullptr;
+    }
+    if (c.cfg)
+    {
+        AMGX_config_destroy(c.cfg);
+        c.cfg = nullptr;
+    }
+    GS_AMGX(AMGX_config_create(&c.cfg, gscConfig(c).c_str()));
+    GS_AMGX(AMGX_solver_create(&c.slv, s.rsrc, AMGX_mode_dDDI, c.cfg));
+    GS_AMGX(AMGX_solver_setup(c.slv, c.A));
+}
+
+//- res[0..3] of x (coupledSimpleFoam's blockResiduals, serial)
+void gscResidual(gsSolverImpl& s, gscState& c, const double* x, double res[4])
+{
+    const DMesh& m = s.m;
+    GS_CUDA(cudaMemsetAsync(c.acc, 0, 12*sizeof(double)));
+    kCSum4<<<blocks(m.nC), TPB>>>(m.nC, x, c.acc);
+    kCResidual<<<blocks(m.nC), TPB>>>(m.nC, s.rowPtr, s.colIdx, c.bv, x, c.rhs, c.acc);
+    double h[12];
+    GS_CUDA(cudaMemcpy(h, c.acc, 12*sizeof(double), cudaMemcpyDeviceToHost));
+    const double denU = std::max(std::max(h[8], h[9]), h[10]);
+    for (int k = 0; k < 4; k++)
+    {
+        const double d = k < 3 ? std::max(h[8+k], c.ctl.residualFloor*denU) : h[8+k];
+        res[k] = h[4+k]/std::max(d, 1e-300);
+    }
+}
+
+//- Count of non-finite entries of x (4 per cell)
+double gscNonFinite(gsSolverImpl& s, gscState& c, const double* x)
+{
+    GS_CUDA(cudaMemsetAsync(c.acc, 0, gscAcc*sizeof(double)));
+    kCSum4<<<blocks(s.m.nC), TPB>>>(s.m.nC, x, c.acc);
+    double bad = 0;
+    GS_CUDA(cudaMemcpy(&bad, c.acc + 16, sizeof(double), cudaMemcpyDeviceToHost));
+    return bad;
+}
+
+void gscDestroy(gscState* c)
+{
+    if (!c) return;
+    if (c->slv) AMGX_solver_destroy(c->slv);
+    if (c->cfg) AMGX_config_destroy(c->cfg);
+    if (c->vx) AMGX_vector_destroy(c->vx);
+    if (c->vb) AMGX_vector_destroy(c->vb);
+    if (c->A) AMGX_matrix_destroy(c->A);
+    delete c;
+}
+
+} // anonymous namespace
 
 
 // ---------------------------------------------------------------- C interface
@@ -3120,9 +3669,231 @@ void gsaDestroy(gsaMatrix a)
 }
 
 
+int gsCoupledInit(gsSolver sp, const gsCoupledControls* ctrl)
+{
+    gsSolverImpl& s = *sp;
+    try
+    {
+        if (s.ctl.alphaU > 0 || s.ctl.alphaP > 0)
+        {
+            throw std::string("coupled p-U: create the solver with alphaU 0 and alphaP 0");
+        }
+        gscState* c = new gscState();
+        s.coupled = c;
+        c->ctl = *ctrl;
+        c->userConfig = ctrl->amgxConfig ? ctrl->amgxConfig : "";
+        c->ctl.amgxConfig = nullptr;
+        c->smoother = ctrl->smoother;
+        const size_t nC = s.m.nC, nF = s.m.nF, nB = s.m.nB;
+        c->Df = s.track(dalloc<double>(nF));
+        c->DfB = s.track(dalloc<double>(nB));
+        c->uic = s.track(dalloc<double>(3*nB));
+        c->ubc = s.track(dalloc<double>(3*nB));
+        c->bv = s.track(dalloc<double>(16*size_t(s.nnz)));
+        c->rhs = s.track(dalloc<double>(4*nC));
+        c->x0 = s.track(dalloc<double>(4*nC));
+        c->x = s.track(dalloc<double>(4*nC));
+        c->acc = s.track(dalloc<double>(gscAcc));
+        GS_AMGX(AMGX_matrix_create(&c->A, s.rsrc, AMGX_mode_dDDI));
+        GS_AMGX(AMGX_vector_create(&c->vb, s.rsrc, AMGX_mode_dDDI));
+        GS_AMGX(AMGX_vector_create(&c->vx, s.rsrc, AMGX_mode_dDDI));
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsCoupledAssemble(gsSolver sp, gsCoupledReport* rep)
+{
+    gsSolverImpl& s = *sp;
+    const DMesh& m = s.m;
+    const gsControls& ctl = s.ctl;
+    using clock = std::chrono::steady_clock;
+    try
+    {
+        if (!s.coupled)
+        {
+            throw std::string("gsCoupledAssemble before gsCoupledInit");
+        }
+        gscState& c = *s.coupled;
+        std::memset(rep, 0, sizeof(gsCoupledReport));
+        const auto t0 = clock::now();
+
+        // the unrelaxed momentum matrix (as the SIMPLE predictor builds it)
+        kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+        if (ctl.gradULimit > 0)
+        {
+            kLimitGradVec<<<blocks(m.nC), TPB>>>(m, ctl.gradULimit, s.U, s.Ub, s.G);
+        }
+        kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
+        kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
+        kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
+        kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
+        // the lagged pressure gradient
+        kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
+
+        // the block system
+        kCFaceDf<<<blocks(m.nF), TPB>>>(m, s.u.rAU, c.Df);
+        kCBound<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.u.rAU, c.DfB, c.uic, c.ubc);
+        kCAssemble<<<blocks(m.nC), TPB>>>
+        (
+            m, s.u, c.Df, c.DfB, c.uic, c.ubc, s.gp, s.pb,
+            s.upPos, s.loPos, s.diagPos, c.ctl.pinCell, c.ctl.pinValue,
+            c.bv, c.rhs
+        );
+        kCPack<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.p, c.x0);
+        s.sync();
+        const auto t1 = clock::now();
+
+        gscResidual(s, c, c.x0, rep->res0);
+        c.assembled = true;
+        rep->smoother = c.smoother;
+        rep->tAssemble = std::chrono::duration<double>(t1 - t0).count();
+        rep->tResidual = std::chrono::duration<double>(clock::now() - t1).count();
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
+int gsCoupledSolve(gsSolver sp, gsCoupledReport* rep, gsReport* turb)
+{
+    gsSolverImpl& s = *sp;
+    const DMesh& m = s.m;
+    using clock = std::chrono::steady_clock;
+    auto sec = [](clock::time_point a, clock::time_point b)
+    {
+        return std::chrono::duration<double>(b - a).count();
+    };
+    try
+    {
+        if (!s.coupled || !s.coupled->assembled)
+        {
+            throw std::string("gsCoupledSolve before gsCoupledAssemble");
+        }
+        gscState& c = *s.coupled;
+        c.assembled = false;
+        const auto t0 = clock::now();
+
+        // the matrix, the right-hand side and the start (all on the GPU)
+        if (!c.uploaded)
+        {
+            GS_AMGX(AMGX_matrix_upload_all(c.A, m.nC, s.nnz, 4, 4, s.rowPtr, s.colIdx, c.bv, nullptr));
+            c.uploaded = true;
+        }
+        else
+        {
+            GS_AMGX(AMGX_matrix_replace_coefficients(c.A, m.nC, s.nnz, c.bv, nullptr));
+        }
+        // a fresh hierarchy for every solve, as coupledSimpleFoam's AmgX
+        // backend with its default pcReuseInterval 1
+        gscRebuildSolver(s, c);
+        const auto t1 = clock::now();
+
+        GS_AMGX(AMGX_vector_upload(c.vb, m.nC, 4, c.rhs));
+        GS_AMGX(AMGX_vector_upload(c.vx, m.nC, 4, c.x0));
+        GS_AMGX(AMGX_solver_solve(c.slv, c.vb, c.vx));
+        AMGX_SOLVE_STATUS status = AMGX_SOLVE_FAILED;
+        AMGX_solver_get_status(c.slv, &status);
+        int its = 0;
+        AMGX_solver_get_iterations_number(c.slv, &its);
+        GS_AMGX(AMGX_vector_download(c.vx, c.x));
+        double bad = gscNonFinite(s, c, c.x);
+
+        if
+        (
+            (status != AMGX_SOLVE_SUCCESS || bad > 0)
+         && c.ctl.fallback && !c.fellBack && c.userConfig.empty()
+        )
+        {
+            // repeated with the other smoother, which the rest of the run
+            // uses (the front end prints the warning)
+            c.smoother = 1 - c.smoother;
+            c.fellBack = true;
+            rep->fellBack = 1;
+            rep->failedStatus = bad > 0 ? -1 : int(status);
+            rep->failedIters = its;
+            gscRebuildSolver(s, c);
+            GS_AMGX(AMGX_vector_upload(c.vx, m.nC, 4, c.x0));
+            GS_AMGX(AMGX_solver_solve(c.slv, c.vb, c.vx));
+            AMGX_solver_get_status(c.slv, &status);
+            AMGX_solver_get_iterations_number(c.slv, &its);
+            GS_AMGX(AMGX_vector_download(c.vx, c.x));
+            bad = gscNonFinite(s, c, c.x);
+        }
+        if (bad > 0)
+        {
+            throw std::string
+            (
+                "the coupled p-U solve diverged (non-finite solution); try the other"
+                " amgxSmoother (GS or DILU) or a smaller time step"
+            );
+        }
+        rep->status = int(status);
+        rep->iters = its;
+        rep->smoother = c.smoother;
+        const auto t2 = clock::now();
+
+        // the new fields, their boundary values and residuals
+        kCUnpack<<<blocks(m.nC), TPB>>>(m.nC, c.x, s.U, s.p);
+        kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        kZeroGradSca<<<blocks(m.nB), TPB>>>(m, m.bPType, s.p, s.pb);
+        gscResidual(s, c, c.x, rep->res1);
+
+        // the conservative flux from the same Df and lagged gradient
+        kCFlux<<<blocks(m.nF), TPB>>>(m, c.Df, s.gp, s.U, s.p, s.phi);
+        kCBFlux<<<blocks(m.nB), TPB>>>(m, c.DfB, c.uic, c.ubc, s.gp, s.U, s.p, s.pb, s.phiB);
+        GS_CUDA(cudaMemsetAsync(c.acc, 0, gscAcc*sizeof(double)));
+        kCContinuity<<<blocks(m.nC), TPB>>>(m, s.phi, s.phiB, c.ctl.pinCell, c.acc);
+        double h[gscAcc];
+        GS_CUDA(cudaMemcpy(h, c.acc, gscAcc*sizeof(double), cudaMemcpyDeviceToHost));
+        rep->contSum = h[12];
+        rep->contGlobal = h[13];
+        rep->contSumNoPin = h[14];
+        {
+            double mx;
+            std::memcpy(&mx, &h[15], sizeof(double));
+            rep->contMax = mx;
+        }
+        rep->contNorm = h[14]/std::max(h[17], 1e-300);
+        s.sync();
+        const auto t3 = clock::now();
+
+        if (turb)
+        {
+            std::memset(turb, 0, sizeof(gsReport));
+        }
+        if (s.ctl.turbulence)
+        {
+            s.correctTurbulence(turb);
+            s.sync();
+        }
+        rep->tSetup = sec(t0, t1);
+        rep->tSolve = sec(t1, t2);
+        rep->tFlux = sec(t2, t3);
+        rep->tTurbulence = sec(t3, clock::now());
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+
 void gsDestroy(gsSolver s)
 {
     if (!s) return;
+    gscDestroy(s->coupled);
     delete s->amg;
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);
     if (s->pCfg) AMGX_config_destroy(s->pCfg);

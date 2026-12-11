@@ -235,6 +235,48 @@ GS_API int gsGetTurbulence(gsSolver s, double* k, double* eps, double* nut);
 GS_API int gsGetNutBoundary(gsSolver s, double* nutB);
 
 
+/* Coupled p-U (coupledSimpleFoam's algorithm, resident on the GPU): the
+   unrelaxed momentum equation, the implicit pressure gradient and the
+   continuity equation with its Rhie-Chow pressure terms, assembled as one
+   4x4-block system on the GPU and solved with block AmgX there.  gsCreate
+   with alphaU 0 and alphaP 0 (a coupled solve has no relaxation). */
+typedef struct
+{
+    int pinCell;            /* cell whose p is set (-1: a fixedValue p patch) */
+    double pinValue;
+    double relTol;          /* AmgX relative tolerance (RELATIVE_INI_CORE) */
+    int maxIter;
+    int smoother;           /* 0 MULTICOLOR_GS, 1 MULTICOLOR_DILU */
+    int fallback;           /* a failed solve is repeated with the other one */
+    double residualFloor;   /* velocity normalisation floor, as coupledSimpleFoam */
+    const char* amgxConfig; /* NULL: the default; else the case's (no tolerance) */
+} gsCoupledControls;
+
+typedef struct
+{
+    double res0[4];         /* Ux Uy Uz p: before the solve */
+    double res1[4];         /* after it */
+    int iters;
+    int status;             /* AMGX_SOLVE_STATUS of the solve kept (0: converged) */
+    int fellBack;           /* the solve was repeated with the other smoother: */
+    int failedStatus, failedIters;   /* ... after this status and iterations */
+    int smoother;           /* the smoother now in use */
+    /* coupledSimpleFoam's continuity check of the new flux */
+    double contSum, contGlobal, contSumNoPin, contMax, contNorm;
+    /* wall times, seconds */
+    double tAssemble, tResidual, tSetup, tSolve, tFlux, tTurbulence;
+} gsCoupledReport;
+
+GS_API int gsCoupledInit(gsSolver s, const gsCoupledControls* ctrl);
+
+/* Assemble the block system from the current fields and measure res0 */
+GS_API int gsCoupledAssemble(gsSolver s, gsCoupledReport* report);
+
+/* Solve it, measure res1, rebuild the conservative flux, check continuity,
+   then (RAS) correct k, epsilon and nut, reported in turbulence */
+GS_API int gsCoupledSolve(gsSolver s, gsCoupledReport* report, gsReport* turbulence);
+
+
 GS_API void gsDestroy(gsSolver s);
 
 GS_API const char* gsLastError(void);

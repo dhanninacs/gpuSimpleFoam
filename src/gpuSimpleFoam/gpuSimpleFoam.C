@@ -646,11 +646,20 @@ int main(int argc, char *argv[])
     }
 
     // ------------------------------------------------- solution controls
-    const dictionary& simple = mesh.solution().subDict("SIMPLE");
-    if (simple.lookupOrDefault<Switch>("consistent", false))
+    // COUPLED in fvSolution: coupledSimpleFoam's coupled p-U algorithm,
+    // resident on the GPU, instead of SIMPLE (SIMPLE is then optional)
+    const bool coupledMode = mesh.solution().found("COUPLED");
+    const dictionary emptyDict;
+    const dictionary& coupledDict =
+        coupledMode ? mesh.solution().subDict("COUPLED") : emptyDict;
+    const dictionary& simple =
+        !coupledMode || mesh.solution().found("SIMPLE")
+      ? mesh.solution().subDict("SIMPLE") : emptyDict;
+    if (!coupledMode && simple.lookupOrDefault<Switch>("consistent", false))
     {
         refuse("SIMPLE consistent yes (SIMPLEC)");
     }
+    if (!coupledMode)
     {
         const label nCorr = simple.lookupOrDefault<label>("nCorrectors", 1);
         if (nCorr != 1)
@@ -664,7 +673,7 @@ int main(int argc, char *argv[])
             );
         }
     }
-    if (!simple.lookupOrDefault<Switch>("momentumPredictor", true))
+    if (!coupledMode && !simple.lookupOrDefault<Switch>("momentumPredictor", true))
     {
         notice
         (
@@ -673,6 +682,7 @@ int main(int argc, char *argv[])
             " predictor. The converged solution is the same; the iterations to it differ."
         );
     }
+    if (!coupledMode)
     {
         // Every SIMPLE entry gpuSimpleFoam reads; anything else is unread
         // (a typo, or a control foamRun has and this solver doesn't)
@@ -693,13 +703,14 @@ int main(int argc, char *argv[])
     }
     ctl.nNonOrthCorr = simple.lookupOrDefault<label>("nNonOrthogonalCorrectors", 0);
     ctl.alphaU =
-        mesh.solution().relaxEquation("U")
+        !coupledMode && mesh.solution().relaxEquation("U")
       ? mesh.solution().equationRelaxationFactor("U") : 0;
     ctl.alphaP =
-        mesh.solution().relaxField("p")
+        !coupledMode && mesh.solution().relaxField("p")
       ? mesh.solution().fieldRelaxationFactor("p") : 0;
     ctl.pRefCell = -1;
     ctl.pRefValue = 0;
+    if (!coupledMode)
     {
         // OpenFOAM's own selection, as foamRun: pRefCell or pRefPoint, and a
         // fatal error naming both when a closed domain has neither
@@ -713,11 +724,18 @@ int main(int argc, char *argv[])
     }
 
     scalar resU = -1, resP = -1, resK = -1, resEps = -1;
-    if (simple.found("residualControl"))
+    const dictionary& controlDict = coupledMode ? coupledDict : simple;
+    if (coupledMode)
     {
-        const dictionary& rc = simple.subDict("residualControl");
-        resU = rc.lookupOrDefault<scalar>("U", -1);
-        resP = rc.lookupOrDefault<scalar>("p", -1);
+        // coupledSimpleFoam's defaults
+        resU = 1e-5;
+        resP = 1e-4;
+    }
+    if (controlDict.found("residualControl"))
+    {
+        const dictionary& rc = controlDict.subDict("residualControl");
+        resU = rc.lookupOrDefault<scalar>("U", resU);
+        resP = rc.lookupOrDefault<scalar>("p", resP);
         resK = rc.lookupOrDefault<scalar>("k", -1);
         resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
         forAllConstIter(dictionary, rc, iter)
@@ -733,7 +751,7 @@ int main(int argc, char *argv[])
                 notice
                 (
                     "ignored",
-                    "SIMPLE.residualControl." + kw
+                    word(coupledMode ? "COUPLED" : "SIMPLE") + ".residualControl." + kw
                   + ": names no field gpuSimpleFoam solves (U, p"
                   + (ctl.turbulence ? ", k, epsilon)" : ")")
                 );
@@ -741,6 +759,7 @@ int main(int argc, char *argv[])
         }
     }
 
+    if (!coupledMode)
     {
         const dictionary& sU = mesh.solution().solverDict("U");
         ctl.UTolerance = sU.lookupOrDefault<scalar>("tolerance", 1e-6);
@@ -755,6 +774,8 @@ int main(int argc, char *argv[])
         ctl.pAdaptive = sp.lookupOrDefault<Switch>("amgxAdaptiveSetup", false);
         ctl.pAdaptFactor = sp.lookupOrDefault<scalar>("amgxAdaptFactor", 3);
         ctl.pGpuAmg = sp.lookupOrDefault<Switch>("gpuAMG", false);
+    }
+    {
         if (ctl.turbulence)
         {
             const dictionary& sk = mesh.solution().solverDict("k");
@@ -774,6 +795,7 @@ int main(int argc, char *argv[])
         }
     }
     string pConfig;
+    if (!coupledMode)
     {
         const dictionary& sp = mesh.solution().solverDict("p");
         if (sp.found("amgxConfig"))
@@ -785,6 +807,8 @@ int main(int argc, char *argv[])
     {
         // The linear solvers are the GPU's own, whatever fvSolution names;
         // the tolerance, relTol and maxIter are the case's.  minIter is not.
+        if (!coupledMode)
+        {
         const dictionary& sp = mesh.solution().solverDict("p");
         notice
         (
@@ -798,7 +822,12 @@ int main(int argc, char *argv[])
             )
           + " to the case's tolerance, relTol and maxIter"
         );
-        wordList fields({"U"});
+        }
+        wordList fields;
+        if (!coupledMode)
+        {
+            fields.append("U");
+        }
         if (ctl.turbulence)
         {
             fields.append("k");
@@ -814,7 +843,10 @@ int main(int argc, char *argv[])
               + " with Jacobi sweeps to the case's tolerance, relTol and maxIter"
             );
         }
-        fields.append("p");
+        if (!coupledMode)
+        {
+            fields.append("p");
+        }
         for (const word& f : fields)
         {
             if (mesh.solution().solverDict(f).lookupOrDefault<label>("minIter", 0) > 0)
@@ -822,6 +854,145 @@ int main(int argc, char *argv[])
                 notice("ignored", f + ": minIter (gpuSimpleFoam stops at the tolerance)");
             }
         }
+    }
+
+    // ------------------------------------------------ coupled p-U controls
+    gsCoupledControls cctl;
+    std::memset(&cctl, 0, sizeof(cctl));
+    string coupledConfig;
+    label nOuterIterations = 0;
+    if (coupledMode)
+    {
+        static const char* known[] =
+        {
+            "nOuterIterations", "linearSolver", "residualControl", "pRefCell",
+            "pRefValue", "relTol", "maxLinearIter", "amgxSmoother", "amgxFallback",
+            "amgxConfig", "residualFloor", "timing", "transient", "pseudoTransient",
+            "solveEnergy", "solidRegions", "rhieChowFactor", "amgxPrecision",
+            "adaptiveTolerance", "pcReuseInterval", "amgxReuse", "relTolReduction",
+            "limitMagImplicit", "limitMagGain", "amgxVerbose"
+        };
+        forAllConstIter(dictionary, coupledDict, iter)
+        {
+            bool found = false;
+            for (const char* k : known) found = found || iter().keyword() == k;
+            if (!found)
+            {
+                notice("unread", "COUPLED." + iter().keyword());
+            }
+        }
+        if (coupledDict.lookupOrDefault<Switch>("transient", false))
+        {
+            refuse("COUPLED transient yes (the GPU coupled mode is steady)");
+        }
+        if (coupledDict.lookupOrDefault<Switch>("pseudoTransient", false))
+        {
+            refuse("COUPLED pseudoTransient yes");
+        }
+        if
+        (
+            coupledDict.lookupOrDefault<Switch>("solveEnergy", false)
+         || coupledDict.found("solidRegions")
+        )
+        {
+            refuse("COUPLED solveEnergy or solidRegions (energy and conjugate heat transfer)");
+        }
+        if (coupledDict.lookupOrDefault<scalar>("rhieChowFactor", 1.0) != 1.0)
+        {
+            refuse("COUPLED rhieChowFactor other than 1");
+        }
+        if (coupledDict.lookupOrDefault<word>("amgxPrecision", "double") != "double")
+        {
+            refuse("COUPLED amgxPrecision other than double");
+        }
+        if (ctl.porosity)
+        {
+            refuse("porosityForce with COUPLED (not in the GPU coupled mode yet)");
+        }
+        if (ctl.limitMag)
+        {
+            refuse("limitMag with COUPLED (not in the GPU coupled mode yet)");
+        }
+        if (coupledDict.lookupOrDefault<Switch>("adaptiveTolerance", false))
+        {
+            notice("ignored", "COUPLED.adaptiveTolerance: the AmgX relTol stays fixed");
+        }
+        if (coupledDict.lookupOrDefault<label>("pcReuseInterval", 1) != 1)
+        {
+            notice("ignored", "COUPLED.pcReuseInterval: the hierarchy is rebuilt for every solve");
+        }
+        if (coupledDict.lookupOrDefault<scalar>("relTolReduction", 0) > 0)
+        {
+            notice("ignored", "COUPLED.relTolReduction");
+        }
+        {
+            const word ls(coupledDict.lookupOrDefault<word>("linearSolver", "AmgX"));
+            if (ls != "AmgX")
+            {
+                notice
+                (
+                    "approximated",
+                    "COUPLED.linearSolver " + ls + ": gpuSimpleFoam solves the coupled"
+                    " system with block AmgX on the GPU"
+                );
+            }
+        }
+        nOuterIterations = coupledDict.lookupOrDefault<label>("nOuterIterations", 100);
+        cctl.relTol = coupledDict.lookupOrDefault<scalar>("relTol", 1e-6);
+        cctl.maxIter = coupledDict.lookupOrDefault<label>("maxLinearIter", 500);
+        const word sm(coupledDict.lookupOrDefault<word>("amgxSmoother", "GS"));
+        if (sm != "GS" && sm != "DILU")
+        {
+            refuse("COUPLED amgxSmoother " + sm + " (GS or DILU)");
+        }
+        cctl.smoother = sm == "DILU" ? 1 : 0;
+        cctl.fallback =
+            !coupledDict.found("amgxConfig")
+         && coupledDict.lookupOrDefault<Switch>
+            (
+                "amgxFallback", Switch(!coupledDict.found("amgxSmoother"))
+            );
+        if (coupledDict.found("amgxConfig"))
+        {
+            coupledConfig = coupledDict.lookup<string>("amgxConfig");
+            cctl.amgxConfig = coupledConfig.c_str();
+        }
+        cctl.residualFloor = coupledDict.lookupOrDefault<scalar>("residualFloor", 1e-3);
+
+        // the pressure level: a fixedValue p patch, else COUPLED pRefCell
+        // (default 0) pinned to pRefValue, as coupledSimpleFoam
+        bool pFixed = false;
+        forAll(p.boundaryField(), patchi)
+        {
+            pFixed = pFixed || p.boundaryField()[patchi].fixesValue();
+        }
+        cctl.pinCell = pFixed ? -1 : coupledDict.lookupOrDefault<label>("pRefCell", 0);
+        cctl.pinValue = coupledDict.lookupOrDefault<scalar>("pRefValue", 0.0);
+        if (cctl.pinCell >= mesh.nCells())
+        {
+            FatalErrorInFunction
+                << "COUPLED pRefCell " << cctl.pinCell << " is not a cell of the mesh"
+                << exit(FatalError);
+        }
+
+        const std::string smText
+        (
+            coupledConfig.empty()
+          ? std::string("smoother ") + sm.c_str()
+          + (cctl.fallback ? (sm == "DILU" ? ", GS if a solve fails" : ", DILU if a solve fails") : "")
+          : std::string("the case's amgxConfig")
+        );
+        const std::string levelText
+        (
+            pFixed
+          ? std::string("set by a fixedValue patch")
+          : std::string("pinned at cell ") + Foam::name(cctl.pinCell).c_str()
+          + " to " + Foam::name(cctl.pinValue).c_str()
+        );
+        Info<< "Coupled p-U on the GPU: block AmgX (" << smText.c_str()
+            << "), relTol " << cctl.relTol << ", maxLinearIter " << cctl.maxIter
+            << ", " << nOuterIterations << " outer iterations at most, pressure level "
+            << levelText.c_str() << nl << endl;
     }
 
     // ------------------------------------------------------------ the mesh
@@ -1207,6 +1378,205 @@ int main(int argc, char *argv[])
         {
             FatalErrorInFunction << gsLastError() << exit(FatalError);
         }
+    }
+
+    // ---------------------------------------------------- coupled p-U loop
+    // coupledSimpleFoam's steady outer iteration: assemble, test the
+    // residuals of the current fields, solve, rebuild the flux, then the
+    // segregated turbulence update; all on the GPU
+    if (coupledMode)
+    {
+        if (gsCoupledInit(gs, &cctl))
+        {
+            FatalErrorInFunction << gsLastError() << exit(FatalError);
+        }
+        Info<< "\nStarting coupled iteration loop\n" << endl;
+        const char* cname[4] = {"Ux", "Uy", "Uz", "p"};
+        const bool timing = coupledDict.lookupOrDefault<bool>("timing", false);
+        label iter = 0;
+        bool converged = false;
+        scalar cumulativeContErr = 0;
+        // k and epsilon residuals of the previous iteration (-1: not yet)
+        scalar kPrev = -1, epsPrev = -1;
+
+        while (iter < nOuterIterations)
+        {
+            iter++;
+            runTime++;
+            Info<< "Time = " << runTime.userTimeName() << nl << endl;
+
+            gsCoupledReport rep;
+            if (gsCoupledAssemble(gs, &rep))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            converged =
+                iter > 1
+             && rep.res0[0] < resU && rep.res0[1] < resU && rep.res0[2] < resU
+             && rep.res0[3] < resP;
+            if (resK > 0 && kPrev >= resK) converged = false;
+            if (resEps > 0 && epsPrev >= resEps) converged = false;
+
+            if (converged)
+            {
+                Residuals<vector>::append
+                (
+                    mesh,
+                    SolverPerformance<vector>
+                    (
+                        "AmgX", "U",
+                        vector(rep.res0[0], rep.res0[1], rep.res0[2]),
+                        vector(rep.res0[0], rep.res0[1], rep.res0[2]),
+                        Vector<label>(0, 0, 0), true, false
+                    )
+                );
+                Residuals<scalar>::append
+                (
+                    mesh,
+                    SolverPerformance<scalar>("AmgX", "p", rep.res0[3], rep.res0[3], 0, true, false)
+                );
+                for (int k = 0; k < 4; k++)
+                {
+                    Info<< "AmgX:  Solving for " << cname[k]
+                        << ", Initial residual = " << rep.res0[k]
+                        << ", Final residual = " << rep.res0[k]
+                        << ", No Iterations 0" << endl;
+                }
+                Info<< nl << "COUPLED solution converged in " << iter
+                    << " iterations" << nl << endl;
+                unpack();
+                runTime.writeNow();
+                runTime.functionObjects().execute();
+                Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+                    << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+                    << nl << endl;
+                break;
+            }
+
+            gsReport trep;
+            if (gsCoupledSolve(gs, &rep, &trep))
+            {
+                FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (rep.fellBack)
+            {
+                const word other(rep.smoother == 1 ? "DILU" : "GS");
+                const word was(rep.smoother == 1 ? "GS" : "DILU");
+                WarningInFunction
+                    << "AmgX solve with amgxSmoother " << was << " "
+                    << (rep.failedStatus < 0 ? "diverged" : "did not converge")
+                    << " (status " << rep.failedStatus << ", " << rep.failedIters
+                    << " iterations); repeating it with amgxSmoother " << other
+                    << ", which the rest of the run uses. Set amgxSmoother in COUPLED"
+                    << " to choose one and turn this off." << endl;
+            }
+            if (rep.status != 0)
+            {
+                WarningInFunction
+                    << "AmgX solve did not converge (status " << rep.status
+                    << ") after " << rep.iters << " iterations"
+                    << (rep.iters >= cctl.maxIter ? " (maxLinearIter)" : "")
+                    << "; try the other amgxSmoother (GS or DILU)" << endl;
+            }
+            Residuals<vector>::append
+            (
+                mesh,
+                SolverPerformance<vector>
+                (
+                    "AmgX", "U",
+                    vector(rep.res0[0], rep.res0[1], rep.res0[2]),
+                    vector(rep.res1[0], rep.res1[1], rep.res1[2]),
+                    Vector<label>(rep.iters, rep.iters, rep.iters), false, false
+                )
+            );
+            Residuals<scalar>::append
+            (
+                mesh,
+                SolverPerformance<scalar>("AmgX", "p", rep.res0[3], rep.res1[3], rep.iters, false, false)
+            );
+            for (int k = 0; k < 4; k++)
+            {
+                Info<< "AmgX:  Solving for " << cname[k]
+                    << ", Initial residual = " << rep.res0[k]
+                    << ", Final residual = " << rep.res1[k]
+                    << ", No Iterations " << rep.iters << endl;
+            }
+            cumulativeContErr += rep.contGlobal;
+            Info<< "time step continuity errors : sum local = " << rep.contSum
+                << ", global = " << rep.contGlobal
+                << ", cumulative = " << cumulativeContErr << endl;
+            Info<< "coupled assembly check: sum|div(phi)| = " << rep.contSum
+                << " (excl. pRef cell " << rep.contSumNoPin << ")"
+                << ", max|div(phi)| = " << rep.contMax
+                << ", normalised = " << rep.contNorm << endl;
+            if (ctl.turbulence)
+            {
+                Residuals<scalar>::append
+                (
+                    mesh,
+                    SolverPerformance<scalar>
+                    (
+                        "GPUJacobi", "epsilon", trep.epsInitial, trep.epsFinal, trep.epsIters
+                    )
+                );
+                Residuals<scalar>::append
+                (
+                    mesh,
+                    SolverPerformance<scalar>("GPUJacobi", "k", trep.kInitial, trep.kFinal, trep.kIters)
+                );
+                Info<< "GPUJacobi:  Solving for epsilon, Initial residual = " << trep.epsInitial
+                    << ", Final residual = " << trep.epsFinal
+                    << ", No Iterations " << trep.epsIters << endl;
+                Info<< "GPUJacobi:  Solving for k, Initial residual = " << trep.kInitial
+                    << ", Final residual = " << trep.kFinal
+                    << ", No Iterations " << trep.kIters << endl;
+                kPrev = trep.kInitial;
+                epsPrev = trep.epsInitial;
+            }
+            if (timing)
+            {
+                Info<< "timing: assemble " << rep.tAssemble
+                    << " residuals " << rep.tResidual
+                    << " setup " << rep.tSetup
+                    << " solve " << rep.tSolve
+                    << " flux+residuals " << rep.tFlux;
+                if (ctl.turbulence) Info<< " turbulence " << rep.tTurbulence;
+                Info<< endl;
+            }
+
+            const bool last = iter == nOuterIterations;
+            if (last || runTime.writeTime() || !runTime.functionObjects().empty())
+            {
+                unpack();
+            }
+            if (last)
+            {
+                runTime.writeNow();
+            }
+            else
+            {
+                runTime.write();
+            }
+            runTime.functionObjects().execute();
+            Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
+                << "  ClockTime = " << runTime.elapsedClockTime() << " s"
+                << nl << endl;
+        }
+
+        if (!converged)
+        {
+            Info<< nl << "COUPLED did NOT converge within " << nOuterIterations
+                << " outer iterations" << nl << endl;
+            if (iter == 0)
+            {
+                unpack();
+                runTime.writeNow();
+            }
+        }
+        runTime.functionObjects().end();
+        gsDestroy(gs);
+        Info<< "End\n" << endl;
+        return 0;
     }
 
     // --------------------------------------------------------------- loop

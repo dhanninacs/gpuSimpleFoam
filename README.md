@@ -27,7 +27,7 @@ cases.
 
 | | Supported |
 | --- | --- |
-| Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid` |
+| Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid`; or coupled p-U with a `COUPLED` dictionary ([below](#coupled-p-u-on-the-gpu-experimental)) |
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
 | Viscosity | `viscosityModel constant` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
@@ -189,6 +189,64 @@ narrows above about 2M cells, where both solvers are limited by memory bandwidth
 
 `tutorials/windAroundBuildingsPorous` is a ready-to-run example: OpenFOAM's
 `windAroundBuildings` with a porous vegetation zone, 185k cells and kEpsilon. Run `./Allrun` there.
+
+### Coupled p-U on the GPU (experimental)
+
+A `COUPLED` dictionary in `fvSolution` switches gpuSimpleFoam from SIMPLE to
+[coupledSimpleFoam](https://github.com/dhanninacs/coupledSimpleFoam)'s algorithm: momentum and
+continuity solved together as one block system, every outer iteration, without relaxation. A
+coupledSimpleFoam case runs unchanged with `gpuSimpleFoam` in place of `coupledSimpleFoam`, and
+`SIMPLE`, `relaxationFactors` and the `U` and `p` solver dictionaries are then not needed.
+
+- **On the GPU:** the unrelaxed momentum matrix (the same kernels as the SIMPLE predictor), the
+  4x4-block system (momentum, the implicit pressure gradient, continuity with its Rhie-Chow
+  pressure terms and the lagged `grad(p)` correction), the block AmgX solve, the residuals, the
+  conservative flux and the continuity check, then the k and epsilon equations. Nothing is copied
+  to or from the host between iterations except the residuals.
+- **Same discretisation as coupledSimpleFoam:** the same block entries, the same Rhie-Chow
+  coefficient `Df = interpolate(V/cmptAv(aP))`, the same boundary treatment (no Rhie-Chow terms
+  where U is fixed or `inletOutlet`, no flux through `symmetry`, `symmetryPlane` and `slip`), the
+  same pressure pin (`pRefCell`, default 0, when no `fixedValue` p patch sets the level) and the
+  same normalised residuals and `residualControl` (defaults U 1e-5, p 1e-4; k and epsilon checked
+  on their previous iteration).
+- **The solve:** block AmgX, PBiCGStab with aggregation AMG, a new hierarchy every solve. `relTol`
+  (default 1e-6), `maxLinearIter` (500), `amgxSmoother` (`GS` or `DILU`; with neither given, a
+  failed solve is repeated with DILU) and `amgxConfig` are read as coupledSimpleFoam reads them.
+- **Not in the GPU coupled mode yet** (the run stops and says so): `transient`,
+  `pseudoTransient`, `solveEnergy` and conjugate regions, `porosityForce`, `limitMag`,
+  `rhieChowFactor` other than 1, `amgxPrecision mixed`. `adaptiveTolerance`, `pcReuseInterval`
+  and `relTolReduction` are read and ignored, and a `linearSolver` other than AmgX is replaced by
+  block AmgX; each prints a notice. The SIMPLE mode's support matrix applies otherwise.
+
+Checked against coupledSimpleFoam 5a47b49 (CPU assembly; its AmgX backend, Eigen's direct
+solver for the channel) with both run to tight convergence (`relTol 1e-10`, residualControl 1e-9):
+
+| Case | Outer iterations (CPU / GPU) | Largest difference / range |
+| --- | --- | --- |
+| Lid-driven cavity, 32k cells, pressure pinned | 20 / 20 | U 2.5e-15, p 7.3e-15 |
+| Laminar channel, graded 50x16x12, symmetryPlane, zero-gradient outlet | 29 / 29 | U 5.7e-15, p 7.4e-15 |
+| Duct, kEpsilon with wall functions, `inletOutlet` outlet, 8640 cells | 82 / 82 | U 3.4e-13, p 7.5e-14, k 2.6e-12, epsilon 3.9e-12 |
+
+Benchmark: the lid-driven cavity at 64^3 and 100^3 cells, run to convergence (`residualControl`
+U 1e-5, p 1e-4), both with `amgxSmoother DILU`, on an RTX 4000 Ada and an i9-13900 (Linux). The
+coupledSimpleFoam column is its AmgX backend: CPU assembly, the same block AmgX solve on the GPU.
+
+| Mesh | Outer iterations (CPU / GPU) | coupledSimpleFoam | gpuSimpleFoam, coupled mode |
+| --- | --- | ---: | ---: |
+| 262k cells | 11 / 11 | 18.4 s | **9.0 s** |
+| 1M cells | 10 / 10 | 60.4 s | **30.4 s** |
+
+- **Per outer iteration at 1M cells:** coupledSimpleFoam spends 1.3 s on the operators, 0.2 s
+  assembling, 0.2 s on residuals and 0.4 s uploading and setting up AmgX before the 2.0 s solve;
+  the GPU mode spends 0.015 s assembling, 0.006 s on residuals and 0.17 s on setup before the
+  1.8 s solve.
+- **The block AmgX solve is now nearly all of the time.** A faster coupled linear solver is the
+  next step.
+- **`GS`, the default smoother, failed its first solve on both meshes** (500 iterations without
+  converging) and the run went on with DILU, as coupledSimpleFoam does; set `amgxSmoother DILU`
+  on large meshes to skip the failed attempt.
+- These runs shared the machine with an unrelated 8-rank job, which slows the CPU column more than
+  the GPU one.
 
 ## solver gpuAMG for any OpenFOAM solver
 
