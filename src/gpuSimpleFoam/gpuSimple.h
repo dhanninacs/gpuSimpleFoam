@@ -238,13 +238,15 @@ GS_API int gsGetNutBoundary(gsSolver s, double* nutB);
 /* Coupled p-U (coupledSimpleFoam's algorithm, resident on the GPU): the
    unrelaxed momentum equation, the implicit pressure gradient and the
    continuity equation with its Rhie-Chow pressure terms, assembled as one
-   4x4-block system on the GPU and solved with block AmgX there.  gsCreate
+   4x4-block system on the GPU and solved there, with gpuSimpleFoam's own
+   block AMG (gsBlockAmg.cuh) or block AmgX.  gsCreate
    with alphaU 0 and alphaP 0 (a coupled solve has no relaxation). */
 typedef struct
 {
     int pinCell;            /* cell whose p is set (-1: a fixedValue p patch) */
     double pinValue;
-    double relTol;          /* AmgX relative tolerance (RELATIVE_INI_CORE) */
+    int solver;             /* 0 block AmgX, 1 gpuAMG (block AMG + GCR) */
+    double relTol;          /* relative tolerance: |b - A x| <= relTol |b - A x0| (L2) */
     int maxIter;
     int smoother;           /* 0 MULTICOLOR_GS, 1 MULTICOLOR_DILU */
     int fallback;           /* a failed solve is repeated with the other one */
@@ -260,7 +262,13 @@ typedef struct
     int status;             /* AMGX_SOLVE_STATUS of the solve kept (0: converged) */
     int fellBack;           /* the solve was repeated with the other smoother: */
     int failedStatus, failedIters;   /* ... after this status and iterations */
-    int smoother;           /* the smoother now in use */
+    int smoother;           /* the AmgX smoother now in use */
+    int solver;             /* the solver that made this solve: 0 AmgX, 1 gpuAMG */
+    int solverFellBack;     /* gpuAMG failed (gsbIters iterations, |r|/|r0| gsbRatio);
+                               the solve was repeated with AmgX, which the rest
+                               of the run uses */
+    int gsbIters;
+    double gsbRatio;
     /* coupledSimpleFoam's continuity check of the new flux */
     double contSum, contGlobal, contSumNoPin, contMax, contNorm;
     /* wall times, seconds */

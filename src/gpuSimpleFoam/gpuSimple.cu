@@ -21,6 +21,7 @@
 
 #include "gpuSimple.h"
 #include "gsAmg.cuh"
+#include "gsBlockAmg.cuh"
 
 #include <amgx_c.h>
 #include <cuda_runtime.h>
@@ -2400,6 +2401,9 @@ struct gscState
     AMGX_solver_handle slv = nullptr;
     bool uploaded = false;
     bool assembled = false;
+    int nSolve = 0;
+    bool useBlockAmg = false;
+    gsbamg::Solver* bamg = nullptr;
 };
 
 namespace
@@ -2579,7 +2583,8 @@ __global__ void kCAssemble
     const DMesh m, const UCoeffs u, const double* Df, const double* DfB,
     const double* uic, const double* ubc, const double* gp, const double* pb,
     const int* upPos, const int* loPos, const int* diagPos,
-    const int pinCell, const double pinValue, double* bv, double* rhs
+    const int pinCell, const double pinValue, const int pinScaled,
+    double* bv, double* rhs
 )
 {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
@@ -2671,9 +2676,14 @@ __global__ void kCAssemble
 
     if (pin)
     {
+        // p = pinValue; for gpuAMG the row keeps the cell's own pressure
+        // diagonal rather than 1, whose 1e5-1e6 times larger entry spoiled
+        // the float coarse levels of its aggregate (AmgX keeps 1, as
+        // coupledSimpleFoam)
+        const double s = pinScaled && d[15] > 0 ? d[15] : 1.0;
         d[12] = d[13] = d[14] = 0;
-        d[15] = 1;
-        r[3] = pinValue;
+        d[15] = s;
+        r[3] = s*pinValue;
     }
     double* db = bv + 16*size_t(diagPos[c]);
     for (int i = 0; i < 16; i++) db[i] = d[i];
@@ -2898,6 +2908,7 @@ double gscNonFinite(gsSolverImpl& s, gscState& c, const double* x)
 void gscDestroy(gscState* c)
 {
     if (!c) return;
+    delete c->bamg;
     if (c->slv) AMGX_solver_destroy(c->slv);
     if (c->cfg) AMGX_config_destroy(c->cfg);
     if (c->vx) AMGX_vector_destroy(c->vx);
@@ -3684,6 +3695,7 @@ int gsCoupledInit(gsSolver sp, const gsCoupledControls* ctrl)
         c->userConfig = ctrl->amgxConfig ? ctrl->amgxConfig : "";
         c->ctl.amgxConfig = nullptr;
         c->smoother = ctrl->smoother;
+        c->useBlockAmg = ctrl->solver == 1;
         const size_t nC = s.m.nC, nF = s.m.nF, nB = s.m.nB;
         c->Df = s.track(dalloc<double>(nF));
         c->DfB = s.track(dalloc<double>(nB));
@@ -3743,7 +3755,7 @@ int gsCoupledAssemble(gsSolver sp, gsCoupledReport* rep)
         (
             m, s.u, c.Df, c.DfB, c.uic, c.ubc, s.gp, s.pb,
             s.upPos, s.loPos, s.diagPos, c.ctl.pinCell, c.ctl.pinValue,
-            c.bv, c.rhs
+            int(c.useBlockAmg), c.bv, c.rhs
         );
         kCPack<<<blocks(m.nC), TPB>>>(m.nC, s.U, s.p, c.x0);
         s.sync();
@@ -3782,64 +3794,129 @@ int gsCoupledSolve(gsSolver sp, gsCoupledReport* rep, gsReport* turb)
         gscState& c = *s.coupled;
         c.assembled = false;
         const auto t0 = clock::now();
-
-        // the matrix, the right-hand side and the start (all on the GPU)
-        if (!c.uploaded)
+        auto t1 = t0;
+        c.nSolve++;
+        if (const char* dir = std::getenv("GS_COUPLED_DUMP"))
         {
-            GS_AMGX(AMGX_matrix_upload_all(c.A, m.nC, s.nnz, 4, 4, s.rowPtr, s.colIdx, c.bv, nullptr));
-            c.uploaded = true;
+            // development aid: the block system of solve GS_COUPLED_DUMP_SOLVE
+            // (default 2) as raw binaries, for tests/coupled
+            const char* at = std::getenv("GS_COUPLED_DUMP_SOLVE");
+            if (c.nSolve == (at ? std::atoi(at) : 2))
+            {
+                auto dump = [&](const char* name, const void* d, size_t bytes)
+                {
+                    std::vector<char> h(bytes);
+                    GS_CUDA(cudaMemcpy(h.data(), d, bytes, cudaMemcpyDeviceToHost));
+                    const std::string f = std::string(dir) + "/" + name;
+                    FILE* fp = std::fopen(f.c_str(), "wb");
+                    if (!fp) throw "cannot write " + f;
+                    std::fwrite(h.data(), 1, bytes, fp);
+                    std::fclose(fp);
+                };
+                const int n[2] = {m.nC, s.nnz};
+                FILE* fp = std::fopen((std::string(dir) + "/size").c_str(), "wb");
+                if (fp) { std::fwrite(n, sizeof n, 1, fp); std::fclose(fp); }
+                dump("rowPtr", s.rowPtr, (m.nC + 1)*sizeof(int));
+                dump("colIdx", s.colIdx, size_t(s.nnz)*sizeof(int));
+                dump("vals", c.bv, size_t(s.nnz)*16*sizeof(double));
+                dump("rhs", c.rhs, size_t(m.nC)*4*sizeof(double));
+                dump("x0", c.x0, size_t(m.nC)*4*sizeof(double));
+            }
         }
-        else
-        {
-            GS_AMGX(AMGX_matrix_replace_coefficients(c.A, m.nC, s.nnz, c.bv, nullptr));
-        }
-        // a fresh hierarchy for every solve, as coupledSimpleFoam's AmgX
-        // backend with its default pcReuseInterval 1
-        gscRebuildSolver(s, c);
-        const auto t1 = clock::now();
 
-        GS_AMGX(AMGX_vector_upload(c.vb, m.nC, 4, c.rhs));
-        GS_AMGX(AMGX_vector_upload(c.vx, m.nC, 4, c.x0));
-        GS_AMGX(AMGX_solver_solve(c.slv, c.vb, c.vx));
+        // gpuSimpleFoam's own block AMG (a new hierarchy for every solve: its
+        // setup is a few percent of the solve), or block AmgX
         AMGX_SOLVE_STATUS status = AMGX_SOLVE_FAILED;
-        AMGX_solver_get_status(c.slv, &status);
         int its = 0;
-        AMGX_solver_get_iterations_number(c.slv, &its);
-        GS_AMGX(AMGX_vector_download(c.vx, c.x));
-        double bad = gscNonFinite(s, c, c.x);
-
-        if
-        (
-            (status != AMGX_SOLVE_SUCCESS || bad > 0)
-         && c.ctl.fallback && !c.fellBack && c.userConfig.empty()
-        )
+        double bad = 0;
+        rep->solverFellBack = 0;
+        if (c.useBlockAmg)
         {
-            // repeated with the other smoother, which the rest of the run
-            // uses (the front end prints the warning)
-            c.smoother = 1 - c.smoother;
-            c.fellBack = true;
-            rep->fellBack = 1;
-            rep->failedStatus = bad > 0 ? -1 : int(status);
-            rep->failedIters = its;
+            rep->solver = 1;
+            if (!c.bamg) c.bamg = new gsbamg::Solver();
+            GS_CUDA(cudaDeviceSynchronize());
+            c.bamg->setup(m.nC, s.nnz, s.rowPtr, s.colIdx, c.bv);
+            t1 = clock::now();
+            GS_CUDA(cudaMemcpy(c.x, c.x0, size_t(m.nC)*4*sizeof(double), cudaMemcpyDeviceToDevice));
+            const gsbamg::Result r = c.bamg->solve(c.rhs, c.x, c.ctl.relTol, c.ctl.maxIter);
+            GS_CUDA(cudaStreamSynchronize(c.bamg->stream()));
+            if (r.converged && r.finite && gscNonFinite(s, c, c.x) == 0)
+            {
+                rep->status = 0;
+                rep->iters = r.iters;
+                rep->smoother = c.smoother;
+            }
+            else
+            {
+                // repeated with block AmgX, which the rest of the run uses
+                // (the front end prints the warning)
+                rep->solverFellBack = 1;
+                rep->gsbIters = r.iters;
+                rep->gsbRatio = r.r0 > 0 ? r.r/r.r0 : -1;
+                c.useBlockAmg = false;
+                delete c.bamg;
+                c.bamg = nullptr;
+            }
+        }
+        if (!c.useBlockAmg)
+        {
+            rep->solver = 0;
+            // the matrix, the right-hand side and the start (all on the GPU)
+            if (!c.uploaded)
+            {
+                GS_AMGX(AMGX_matrix_upload_all(c.A, m.nC, s.nnz, 4, 4, s.rowPtr, s.colIdx, c.bv, nullptr));
+                c.uploaded = true;
+            }
+            else
+            {
+                GS_AMGX(AMGX_matrix_replace_coefficients(c.A, m.nC, s.nnz, c.bv, nullptr));
+            }
+            // a fresh hierarchy for every solve, as coupledSimpleFoam's AmgX
+            // backend with its default pcReuseInterval 1
             gscRebuildSolver(s, c);
+            t1 = clock::now();
+
+            GS_AMGX(AMGX_vector_upload(c.vb, m.nC, 4, c.rhs));
             GS_AMGX(AMGX_vector_upload(c.vx, m.nC, 4, c.x0));
             GS_AMGX(AMGX_solver_solve(c.slv, c.vb, c.vx));
             AMGX_solver_get_status(c.slv, &status);
             AMGX_solver_get_iterations_number(c.slv, &its);
             GS_AMGX(AMGX_vector_download(c.vx, c.x));
             bad = gscNonFinite(s, c, c.x);
-        }
-        if (bad > 0)
-        {
-            throw std::string
+
+            if
             (
-                "the coupled p-U solve diverged (non-finite solution); try the other"
-                " amgxSmoother (GS or DILU) or a smaller time step"
-            );
+                (status != AMGX_SOLVE_SUCCESS || bad > 0)
+             && c.ctl.fallback && !c.fellBack && c.userConfig.empty()
+            )
+            {
+                // repeated with the other smoother, which the rest of the run
+                // uses (the front end prints the warning)
+                c.smoother = 1 - c.smoother;
+                c.fellBack = true;
+                rep->fellBack = 1;
+                rep->failedStatus = bad > 0 ? -1 : int(status);
+                rep->failedIters = its;
+                gscRebuildSolver(s, c);
+                GS_AMGX(AMGX_vector_upload(c.vx, m.nC, 4, c.x0));
+                GS_AMGX(AMGX_solver_solve(c.slv, c.vb, c.vx));
+                AMGX_solver_get_status(c.slv, &status);
+                AMGX_solver_get_iterations_number(c.slv, &its);
+                GS_AMGX(AMGX_vector_download(c.vx, c.x));
+                bad = gscNonFinite(s, c, c.x);
+            }
+            if (bad > 0)
+            {
+                throw std::string
+                (
+                    "the coupled p-U solve diverged (non-finite solution); try the other"
+                    " amgxSmoother (GS or DILU) or a smaller time step"
+                );
+            }
+            rep->status = int(status);
+            rep->iters = its;
+            rep->smoother = c.smoother;
         }
-        rep->status = int(status);
-        rep->iters = its;
-        rep->smoother = c.smoother;
         const auto t2 = clock::now();
 
         // the new fields, their boundary values and residuals

@@ -926,14 +926,15 @@ int main(int argc, char *argv[])
             notice("ignored", "COUPLED.relTolReduction");
         }
         {
-            const word ls(coupledDict.lookupOrDefault<word>("linearSolver", "AmgX"));
-            if (ls != "AmgX")
+            const word ls(coupledDict.lookupOrDefault<word>("linearSolver", "gpuAMG"));
+            cctl.solver = ls == "AmgX" ? 0 : 1;
+            if (ls != "AmgX" && ls != "gpuAMG")
             {
                 notice
                 (
                     "approximated",
                     "COUPLED.linearSolver " + ls + ": gpuSimpleFoam solves the coupled"
-                    " system with block AmgX on the GPU"
+                    " system on the GPU with gpuAMG (or linearSolver AmgX)"
                 );
             }
         }
@@ -975,12 +976,18 @@ int main(int argc, char *argv[])
                 << exit(FatalError);
         }
 
-        const std::string smText
+        const std::string amgxText
         (
             coupledConfig.empty()
           ? std::string("smoother ") + sm.c_str()
           + (cctl.fallback ? (sm == "DILU" ? ", GS if a solve fails" : ", DILU if a solve fails") : "")
           : std::string("the case's amgxConfig")
+        );
+        const std::string smText
+        (
+            cctl.solver == 1
+          ? "gpuAMG (block AMG, GCR); block AmgX (" + amgxText + ") if a solve fails"
+          : "block AmgX (" + amgxText + ")"
         );
         const std::string levelText
         (
@@ -989,8 +996,8 @@ int main(int argc, char *argv[])
           : std::string("pinned at cell ") + Foam::name(cctl.pinCell).c_str()
           + " to " + Foam::name(cctl.pinValue).c_str()
         );
-        Info<< "Coupled p-U on the GPU: block AmgX (" << smText.c_str()
-            << "), relTol " << cctl.relTol << ", maxLinearIter " << cctl.maxIter
+        Info<< "Coupled p-U on the GPU: " << smText.c_str()
+            << ", relTol " << cctl.relTol << ", maxLinearIter " << cctl.maxIter
             << ", " << nOuterIterations << " outer iterations at most, pressure level "
             << levelText.c_str() << nl << endl;
     }
@@ -1393,6 +1400,7 @@ int main(int argc, char *argv[])
         Info<< "\nStarting coupled iteration loop\n" << endl;
         const char* cname[4] = {"Ux", "Uy", "Uz", "p"};
         const bool timing = coupledDict.lookupOrDefault<bool>("timing", false);
+        word coupledSolverName(cctl.solver == 1 ? "gpuAMG" : "AmgX");
         label iter = 0;
         bool converged = false;
         scalar cumulativeContErr = 0;
@@ -1424,7 +1432,7 @@ int main(int argc, char *argv[])
                     mesh,
                     SolverPerformance<vector>
                     (
-                        "AmgX", "U",
+                        coupledSolverName, "U",
                         vector(rep.res0[0], rep.res0[1], rep.res0[2]),
                         vector(rep.res0[0], rep.res0[1], rep.res0[2]),
                         Vector<label>(0, 0, 0), true, false
@@ -1433,11 +1441,11 @@ int main(int argc, char *argv[])
                 Residuals<scalar>::append
                 (
                     mesh,
-                    SolverPerformance<scalar>("AmgX", "p", rep.res0[3], rep.res0[3], 0, true, false)
+                    SolverPerformance<scalar>(coupledSolverName, "p", rep.res0[3], rep.res0[3], 0, true, false)
                 );
                 for (int k = 0; k < 4; k++)
                 {
-                    Info<< "AmgX:  Solving for " << cname[k]
+                    Info<< coupledSolverName << ":  Solving for " << cname[k]
                         << ", Initial residual = " << rep.res0[k]
                         << ", Final residual = " << rep.res0[k]
                         << ", No Iterations 0" << endl;
@@ -1458,6 +1466,15 @@ int main(int argc, char *argv[])
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
             }
+            if (rep.solverFellBack)
+            {
+                WarningInFunction
+                    << "gpuAMG did not converge (" << rep.gsbIters << " iterations, |r|/|r0| = "
+                    << rep.gsbRatio << "); repeating the solve with block AmgX, which the"
+                    << " rest of the run uses. Set linearSolver AmgX in COUPLED to start"
+                    << " with it." << endl;
+            }
+            coupledSolverName = rep.solver == 1 ? "gpuAMG" : "AmgX";
             if (rep.fellBack)
             {
                 const word other(rep.smoother == 1 ? "DILU" : "GS");
@@ -1473,7 +1490,7 @@ int main(int argc, char *argv[])
             if (rep.status != 0)
             {
                 WarningInFunction
-                    << "AmgX solve did not converge (status " << rep.status
+                    << coupledSolverName << " solve did not converge (status " << rep.status
                     << ") after " << rep.iters << " iterations"
                     << (rep.iters >= cctl.maxIter ? " (maxLinearIter)" : "")
                     << "; try the other amgxSmoother (GS or DILU)" << endl;
@@ -1483,7 +1500,7 @@ int main(int argc, char *argv[])
                 mesh,
                 SolverPerformance<vector>
                 (
-                    "AmgX", "U",
+                    coupledSolverName, "U",
                     vector(rep.res0[0], rep.res0[1], rep.res0[2]),
                     vector(rep.res1[0], rep.res1[1], rep.res1[2]),
                     Vector<label>(rep.iters, rep.iters, rep.iters), false, false
@@ -1492,11 +1509,11 @@ int main(int argc, char *argv[])
             Residuals<scalar>::append
             (
                 mesh,
-                SolverPerformance<scalar>("AmgX", "p", rep.res0[3], rep.res1[3], rep.iters, false, false)
+                SolverPerformance<scalar>(coupledSolverName, "p", rep.res0[3], rep.res1[3], rep.iters, false, false)
             );
             for (int k = 0; k < 4; k++)
             {
-                Info<< "AmgX:  Solving for " << cname[k]
+                Info<< coupledSolverName << ":  Solving for " << cname[k]
                     << ", Initial residual = " << rep.res0[k]
                     << ", Final residual = " << rep.res1[k]
                     << ", No Iterations " << rep.iters << endl;
