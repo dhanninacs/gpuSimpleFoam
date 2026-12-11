@@ -228,9 +228,14 @@ coupledSimpleFoam case runs unchanged with `gpuSimpleFoam` in place of `coupledS
   (default 1e-6, relative to the starting residual in both), `maxLinearIter` (500),
   `amgxSmoother` (`GS` or `DILU`; with neither given, a failed AmgX solve is repeated with DILU)
   and `amgxConfig` are read as coupledSimpleFoam reads them.
+- **`porosityForce` and `limitMag`, as coupledSimpleFoam:** the porosity's implicit part on the
+  momentum diagonal (so in aP and the Rhie-Chow `Df`), its explicit part in the source; `limitMag`
+  clips U after the solve (the flux stays the conservative coupled one) and, with
+  `limitMagImplicit` (default on), also adds coupledSimpleFoam's implicit drag, an integral
+  controller with gain `limitMagGain` (default 0.3), printed every outer iteration.
 - **Not in the GPU coupled mode yet** (the run stops and says so): `transient`,
-  `pseudoTransient`, `solveEnergy` and conjugate regions, `porosityForce`, `limitMag`,
-  `rhieChowFactor` other than 1, `amgxPrecision mixed`. `adaptiveTolerance`, `pcReuseInterval`
+  `pseudoTransient`, `solveEnergy` and conjugate regions, `rhieChowFactor` other than 1,
+  `amgxPrecision mixed`. `adaptiveTolerance`, `pcReuseInterval`
   and `relTolReduction` are read and ignored, and a `linearSolver` other than gpuAMG or AmgX is
   replaced by gpuAMG; each prints a notice. The SIMPLE mode's support matrix applies otherwise.
 
@@ -243,6 +248,16 @@ with `linearSolver AmgX`:
 | Lid-driven cavity, 32k cells, pressure pinned | 20 / 20 | U 2.5e-15, p 7.3e-15 |
 | Laminar channel, graded 50x16x12, symmetryPlane, zero-gradient outlet | 29 / 29 | U 5.7e-15, p 7.4e-15 |
 | Duct, kEpsilon with wall functions, `inletOutlet` outlet, 8640 cells | 82 / 82 | U 3.4e-13, p 7.5e-14, k 2.6e-12, epsilon 3.9e-12 |
+
+coupledSimpleFoam's `porousBlockage` tutorial (front and back as `symmetryPlane`, as
+gpuSimpleFoam has no `empty`), at its own tolerances, coupledSimpleFoam 5a47b49 against the GPU
+mode with gpuAMG (block AmgX gives the same):
+
+| Case | Outer iterations (CPU / GPU) | Inlet p, zone mean \|U\| | Largest difference / range | Wall time (CPU / GPU) |
+| --- | --- | --- | --- | --- |
+| Darcy porous zone | 31 / 31 | 0.2555385, 0.705062 (both) | U 6.9e-12, p 2.1e-13 | 5 s / 1 s |
+| Darcy-Forchheimer, anisotropic, rotated axes | 38 / 38 | 0.2801604, 0.676260 (both) | U 6.7e-13, p 1.8e-13 | 7 s / 2 s |
+| Darcy + `limitMag` 1.15, active on 170 cells | 189 / 189 | 0.3461030, 0.725801 (both) | U 7.4e-14, p 1.9e-12 | 33 s / 6 s |
 
 gpuAMG against block AmgX, both in the GPU coupled mode, on the same three cases at the same
 tolerances: the same outer iterations on each, every solve made by gpuAMG (no fallback), and the

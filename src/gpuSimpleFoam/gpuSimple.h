@@ -248,6 +248,9 @@ typedef struct
     int solver;             /* 0 block AmgX, 1 gpuAMG (block AMG + GCR) */
     int setupInterval;      /* gpuAMG: a new hierarchy every n solves, new values
                                only in between (<= 0: the default) */
+    int limitMagImplicit;   /* limitMag (gsControls) also as coupledSimpleFoam's
+                               implicit drag on the momentum diagonal */
+    double limitMagGain;    /* its integral gain */
     double relTol;          /* relative tolerance: |b - A x| <= relTol |b - A x0| (L2) */
     int maxIter;
     int smoother;           /* 0 MULTICOLOR_GS, 1 MULTICOLOR_DILU */
@@ -271,6 +274,10 @@ typedef struct
                                of the run uses */
     int gsbIters;
     double gsbRatio;
+    /* implicit limitMag (gsCoupledAssemble): cells with drag, max |U|/limit
+       of the last unclipped solution, max drag/aP */
+    int limActive;
+    double limMaxRatio, limMaxDrag;
     /* coupledSimpleFoam's continuity check of the new flux */
     double contSum, contGlobal, contSumNoPin, contMax, contNorm;
     /* wall times, seconds */

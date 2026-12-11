@@ -1066,6 +1066,50 @@ __global__ void kUCorrect(const int n, const double* HbyA, const double* rAU, co
 
 //- fvConstraint limitMag: clamp a cell's |U| to max, as OpenFOAM's
 //  limitMag::constrainType does
+//- coupled mode, implicit limitMag (coupledSimpleFoam's controller): the
+//  ratio |U|/max of the unclipped solution, per limited cell
+__global__ void kLimitRatio
+(
+    const int n, const int* lim, const double maxU, const double* U, double* ratio
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= n || (lim && !lim[c])) return;
+    const double* u = U + 3*c;
+    ratio[c] = sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2])/maxU;
+}
+
+//- the drag kLim V on the momentum diagonal, kLim updated by
+//  kLim <- max(0, kLim + gain (aP/V) (ratio - 1)), aP the LDU diagonal;
+//  acc: [0] active cells, [1] max ratio, [2] max kLim/(aP/V) (bit patterns
+//  of non-negative doubles, so atomicMax on them orders them)
+__global__ void kLimitDrag
+(
+    const DMesh m, const int* lim, const double gain, const double* ratio,
+    double* kLim, double* D, double* Dk, double* DA, double* rAU, double* acc
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC || (lim && !lim[c])) return;
+    const double V = m.V[c];
+    const double aPbyV = D[c]/V;
+    const double k = fmax(kLim[c] + gain*aPbyV*(ratio[c] - 1), 0.0);
+    kLim[c] = k;
+    atomicMax(reinterpret_cast<unsigned long long*>(acc + 1),
+        static_cast<unsigned long long>(__double_as_longlong(fmax(ratio[c], 0.0))));
+    if (k > 0)
+    {
+        atomicAdd(acc, 1.0);
+        atomicMax(reinterpret_cast<unsigned long long*>(acc + 2),
+            static_cast<unsigned long long>(__double_as_longlong(k/aPbyV)));
+        const double add = k*V;
+        D[c] += add;
+        for (int j = 0; j < 3; j++) Dk[3*c+j] += add;
+        DA[c] += add;
+        rAU[c] = V/DA[c];
+    }
+}
+
 __global__ void kLimitMagCells
 (
     const int n, const int* lim, const double maxU, double* U
@@ -2405,6 +2449,8 @@ struct gscState
     bool useBlockAmg = false;
     gsbamg::Solver* bamg = nullptr;
     int bamgAge = 0;            // solves since the hierarchy was built
+    double* kLim = nullptr;     // implicit limitMag drag per cell (nullptr: none)
+    double* limRatio = nullptr; // |U|/max of the last unclipped solution
 };
 
 namespace
@@ -3715,6 +3761,15 @@ int gsCoupledInit(gsSolver sp, const gsCoupledControls* ctrl)
         c->x0 = s.track(dalloc<double>(4*nC));
         c->x = s.track(dalloc<double>(4*nC));
         c->acc = s.track(dalloc<double>(gscAcc));
+        if (s.ctl.limitMag && ctrl->limitMagImplicit)
+        {
+            c->kLim = s.track(dalloc<double>(nC));
+            c->limRatio = s.track(dalloc<double>(nC));
+            GS_CUDA(cudaMemset(c->kLim, 0, nC*sizeof(double)));
+            GS_CUDA(cudaMemset(c->limRatio, 0, nC*sizeof(double)));
+            kLimitRatio<<<blocks(s.m.nC), TPB>>>(s.m.nC, s.m.limCell, s.ctl.limitMagMax, s.U, c->limRatio);
+            s.sync();
+        }
         GS_AMGX(AMGX_matrix_create(&c->A, s.rsrc, AMGX_mode_dDDI));
         GS_AMGX(AMGX_vector_create(&c->vb, s.rsrc, AMGX_mode_dDDI));
         GS_AMGX(AMGX_vector_create(&c->vx, s.rsrc, AMGX_mode_dDDI));
@@ -3754,6 +3809,21 @@ int gsCoupledAssemble(gsSolver sp, gsCoupledReport* rep)
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
         kUBFaces<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, s.Gb, s.u);
         kUCells<<<blocks(m.nC), TPB>>>(m, ctl, s.phi, s.phiB, s.U, s.u);
+        if (c.kLim)
+        {
+            // implicit limitMag: the drag also enters aP and the Rhie-Chow Df
+            double h[3] = {0, 0, 0};
+            GS_CUDA(cudaMemcpy(c.acc, h, sizeof h, cudaMemcpyHostToDevice));
+            kLimitDrag<<<blocks(m.nC), TPB>>>
+            (
+                m, m.limCell, c.ctl.limitMagGain, c.limRatio, c.kLim,
+                s.u.D, s.u.Dk, s.u.DA, s.u.rAU, c.acc
+            );
+            GS_CUDA(cudaMemcpy(h, c.acc, sizeof h, cudaMemcpyDeviceToHost));
+            rep->limActive = int(h[0]);
+            rep->limMaxRatio = h[1];
+            rep->limMaxDrag = h[2];
+        }
         // the lagged pressure gradient
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
 
@@ -3970,6 +4040,23 @@ int gsCoupledSolve(gsSolver sp, gsCoupledReport* rep, gsReport* turb)
             rep->contMax = mx;
         }
         rep->contNorm = h[14]/std::max(h[17], 1e-300);
+
+        // field constraints, as coupledSimpleFoam: limitMag on U only (phi
+        // stays the conservative coupled flux), the implicit drag driven by
+        // the solution before the clip, then U's boundary values again
+        if (s.ctl.limitMag)
+        {
+            if (c.kLim)
+            {
+                kLimitRatio<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, s.ctl.limitMagMax, s.U, c.limRatio);
+            }
+            kLimitMagCells<<<blocks(m.nC), TPB>>>(m.nC, m.limCell, s.ctl.limitMagMax, s.U);
+            if (s.ctl.limitMagAll)
+            {
+                kLimitMagB<<<blocks(m.nB), TPB>>>(m, s.ctl.limitMagMax, s.Ub);
+            }
+            kEvalU<<<blocks(m.nB), TPB>>>(m, s.phiB, s.U, s.Ub, 0);
+        }
         s.sync();
         const auto t3 = clock::now();
 

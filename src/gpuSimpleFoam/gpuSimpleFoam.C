@@ -905,13 +905,18 @@ int main(int argc, char *argv[])
         {
             refuse("COUPLED amgxPrecision other than double");
         }
-        if (ctl.porosity)
+        // porosityForce enters the unrelaxed momentum matrix (implicit part
+        // on the diagonal, hence in aP and Df) as in coupledSimpleFoam;
+        // limitMag clips U after the solve and, with limitMagImplicit
+        // (default on), also becomes coupledSimpleFoam's implicit drag
+        cctl.limitMagImplicit =
+            coupledDict.lookupOrDefault<Switch>("limitMagImplicit", true) ? 1 : 0;
+        cctl.limitMagGain = coupledDict.lookupOrDefault<scalar>("limitMagGain", 0.3);
+        if (ctl.limitMag && cctl.limitMagImplicit)
         {
-            refuse("porosityForce with COUPLED (not in the GPU coupled mode yet)");
-        }
-        if (ctl.limitMag)
-        {
-            refuse("limitMag with COUPLED (not in the GPU coupled mode yet)");
+            Info<< "limitMag: implicit on "
+                << (ctl.limitMagAll ? word("all cells") : word("its cellZone"))
+                << ", max " << ctl.limitMagMax << ", gain " << cctl.limitMagGain << endl;
         }
         if (coupledDict.lookupOrDefault<Switch>("adaptiveTolerance", false))
         {
@@ -919,7 +924,12 @@ int main(int argc, char *argv[])
         }
         if (coupledDict.lookupOrDefault<label>("pcReuseInterval", 1) != 1)
         {
-            notice("ignored", "COUPLED.pcReuseInterval: the hierarchy is rebuilt for every solve");
+            notice
+            (
+                "ignored",
+                "COUPLED.pcReuseInterval: block AmgX rebuilds its hierarchy every solve"
+                " (gpuAMG: gpuAMGSetupInterval)"
+            );
         }
         if (coupledDict.lookupOrDefault<scalar>("relTolReduction", 0) > 0)
         {
@@ -1420,6 +1430,12 @@ int main(int argc, char *argv[])
             if (gsCoupledAssemble(gs, &rep))
             {
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
+            }
+            if (ctl.limitMag && cctl.limitMagImplicit)
+            {
+                Info<< "limitMag implicit: active cells " << rep.limActive
+                    << ", max |U|/limit " << rep.limMaxRatio
+                    << ", max drag/aP " << rep.limMaxDrag << endl;
             }
             converged =
                 iter > 1
