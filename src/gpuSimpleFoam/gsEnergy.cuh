@@ -57,6 +57,19 @@ struct State
     AMGX_vector_handle vb = nullptr, vx = nullptr;
     bool uploaded = false;
 
+    //- AmgX solvers kept between solves, one per tolerance decade.  Creating
+    //  a config and solver and setting it up from nothing on every solve cost
+    //  0.08-0.15 s an outer iteration on an 8000-cell case, 5x the p-U solve;
+    //  a kept solver is re-set-up on the new coefficients (AmgX reuses its
+    //  aggregates), with a full setup every 10 uses.
+    struct Kept
+    {
+        AMGX_config_handle cfg = nullptr;
+        AMGX_solver_handle slv = nullptr;
+        int uses = 0;
+    };
+    std::map<int, Kept> kept;
+
     std::vector<void*> mem;
 
     template<class T>
@@ -76,6 +89,11 @@ struct State
 
     ~State()
     {
+        for (auto& k : kept)
+        {
+            if (k.second.slv) AMGX_solver_destroy(k.second.slv);
+            if (k.second.cfg) AMGX_config_destroy(k.second.cfg);
+        }
         if (vx) AMGX_vector_destroy(vx);
         if (vb) AMGX_vector_destroy(vb);
         if (A) AMGX_matrix_destroy(A);
@@ -607,19 +625,32 @@ void gseSolve(gsSolverImpl& s, gsEnergyReport& rep)
         double res = rep.res0;
         while (res > target && rep.attempts < 4)
         {
-            const double tol = std::min(0.1, 0.5*target/std::max(res, 1e-300));
-            AMGX_config_handle cfg = nullptr;
-            AMGX_solver_handle slv = nullptr;
-            GS_AMGX(AMGX_config_create(&cfg, gse::config(e, tol).c_str()));
-            GS_AMGX(AMGX_solver_create(&slv, s.rsrc, AMGX_mode_dDDI, cfg));
-            GS_AMGX(AMGX_solver_setup(slv, e.A));
+            // the relative tolerance, rounded down to its decade (stricter)
+            const double tol0 = std::min(0.1, 0.5*target/std::max(res, 1e-300));
+            const int decade = int(std::floor(std::log10(std::max(tol0, 1e-300))));
+            const double tol = std::pow(10.0, decade);
+            gse::State::Kept& k = e.kept[decade];
+            if (!k.slv)
+            {
+                GS_AMGX(AMGX_config_create(&k.cfg, gse::config(e, tol).c_str()));
+                GS_AMGX(AMGX_solver_create(&k.slv, s.rsrc, AMGX_mode_dDDI, k.cfg));
+                GS_AMGX(AMGX_solver_setup(k.slv, e.A));
+            }
+            else if (k.uses % 10 == 0 || rep.attempts > 0)
+            {
+                GS_AMGX(AMGX_solver_setup(k.slv, e.A));
+            }
+            else
+            {
+                GS_AMGX(AMGX_solver_resetup(k.slv, e.A));
+            }
+            k.uses++;
+            AMGX_solver_handle slv = k.slv;
             GS_AMGX(AMGX_vector_upload(e.vx, e.n, 1, e.x));
             GS_AMGX(AMGX_solver_solve(slv, e.vb, e.vx));
             int its = 0;
             AMGX_solver_get_iterations_number(slv, &its);
             GS_AMGX(AMGX_vector_download(e.vx, e.x));
-            AMGX_solver_destroy(slv);
-            AMGX_config_destroy(cfg);
             rep.iters += its;
             rep.attempts++;
             res = gse::residual(e);

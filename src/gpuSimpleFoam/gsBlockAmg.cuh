@@ -482,6 +482,13 @@ class Solver
     cudaStream_t st_ = nullptr;
     double* sc_ = nullptr;
     double* ks_ = nullptr;             //!< K-cycle scalars, 8 per level
+    //- vcycle(0) recorded as a CUDA graph on its first use after a setup and
+    //  replayed with one launch: a cycle is dozens of small kernels, and at
+    //  about 10 us a launch (WSL2, Windows) they cost more than their work on
+    //  a small mesh (stripChannel, 11k cells: 99k launches, 1.1 of 3.1 s).
+    //  The graph records the level buffers it was captured with; refresh()
+    //  changes values only, so it stays valid until the next setup().
+    cudaGraphExec_t cycle_ = nullptr;
     int kLevels_ = 1;
     // BiCGStab vectors (4n doubles each)
     double *r_ = nullptr, *rh_ = nullptr, *p_ = nullptr, *v_ = nullptr, *s_ = nullptr;
@@ -723,8 +730,20 @@ class Solver
         }
         const double s = normR > 0 && std::isfinite(normR) ? std::sqrt(double(n4))/normR : 1.0;
         kToF<<<nb(n4), TPB, 0, st_>>>(n4, r, s, L.b);
-        vcycle(0);
-        kToD<<<nb(n4), TPB, 0, st_>>>(n4, L.x, 1/s, z);
+        if (!cycle_)
+        {
+            // vcycle swaps level buffers on the host as it records; the graph
+            // then always ends in the buffers lv_ points at afterwards, and
+            // nothing but this replay runs the cycle
+            cudaGraph_t g;
+            GSAMG_CUDA(cudaStreamBeginCapture(st_, cudaStreamCaptureModeThreadLocal));
+            vcycle(0);
+            GSAMG_CUDA(cudaStreamEndCapture(st_, &g));
+            GSAMG_CUDA(cudaGraphInstantiate(&cycle_, g, 0));
+            GSAMG_CUDA(cudaGraphDestroy(g));
+        }
+        GSAMG_CUDA(cudaGraphLaunch(cycle_, st_));
+        kToD<<<nb(n4), TPB, 0, st_>>>(n4, lv_[0].x, 1/s, z);
     }
 
     void spmv(const double* x, double* y)
@@ -762,6 +781,7 @@ public:
     void clear()
     {
         if (st_) cudaStreamSynchronize(st_);
+        if (cycle_) { cudaGraphExecDestroy(cycle_); cycle_ = nullptr; }
         for (void* p : mem_) cudaFree(p);
         mem_.clear();
         lv_.clear();

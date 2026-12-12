@@ -471,6 +471,17 @@ void solveRegion
             IOobject("momentumTransport", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
         );
         ctl.turbulence = word(mt0.lookup("simulationType")) == "RAS" ? 1 : 0;
+        // The model is checked here, before the schemes of its equations are:
+        // a kOmegaSST case has no div(phi,epsilon), and parsing the default
+        // `none` in its place used to crash with "bad stream"
+        if (ctl.turbulence && mt0.found("RAS"))
+        {
+            const word model(mt0.subDict("RAS").lookup("model"));
+            if (model != "kEpsilon" && model != "realizableKE")
+            {
+                refuse("the RAS model " + model + " (kEpsilon or realizableKE)");
+            }
+        }
     }
     {
         const dictionary& d = schemes.subDict("divSchemes");
@@ -560,16 +571,32 @@ void solveRegion
             }
         }
 
-        const word devKey
+        // OpenFOAM 14 builds the stress term's transpose part as a linearly
+        // interpolated face integral (linearViscousStress::DivDevTau, with
+        // fvc::dotInterpolate) and never reads a div((nuEff*dev2(...))) entry,
+        // so a case may leave it out (default none) or name any scheme there.
+        // gpuSimpleFoam does what OpenFOAM does; a scheme other than Gauss
+        // linear is reported as ignored.  The key varies with the model:
+        // nuEff, nu for some laminar cases, rho*nuEff for a foamMultiRun fluid.
+        for
         (
-            mr.active && !d.found("div((nuEff*dev2(T(grad(U)))))")
-          ? "div(((rho*nuEff)*dev2(T(grad(U)))))"
-          : "div((nuEff*dev2(T(grad(U)))))"
-        );
-        const string t = entryText(d, devKey);
-        if (t != "Gauss linear")
+            const word& k :
+            {
+                word("div((nuEff*dev2(T(grad(U)))))"),
+                word("div((nu*dev2(T(grad(U)))))"),
+                word("div(((rho*nuEff)*dev2(T(grad(U)))))")
+            }
+        )
         {
-            refuse("scheme '" + t + "' for " + devKey);
+            if (d.found(k) && entryText(d, k) != "Gauss linear")
+            {
+                notice
+                (
+                    "ignored",
+                    "divSchemes " + k + " " + entryText(d, k)
+                  + ": OpenFOAM interpolates this term linearly whatever the scheme"
+                );
+            }
         }
     }
     {
@@ -1106,10 +1133,6 @@ void solveRegion
               + ": the GPU solves the temperature system with AmgX"
             );
         }
-        if (solveEnergy && coupledDict.found("conjugateRelTol"))
-        {
-            notice("ignored", "COUPLED.conjugateRelTol: every energy solve goes to its tolerance");
-        }
         if (coupledDict.lookupOrDefault<scalar>("rhieChowFactor", 1.0) != 1.0)
         {
             refuse("COUPLED rhieChowFactor other than 1");
@@ -1330,6 +1353,34 @@ void solveRegion
     forAll(mesh.boundary(), patchi)
     {
         const fvPatch& fvp = mesh.boundary()[patchi];
+        if (fvp.type() == "empty")
+        {
+            // A 2D case's front and back.  OpenFOAM gives an empty patch no
+            // finite-volume faces, so it adds nothing to any equation; its
+            // slots in the boundary arrays get zero normal and distance
+            // coefficient, zero-gradient conditions and unit area (so no
+            // kernel divides by zero), and stay out of every sum.
+            const polyPatch& pp = mesh.boundary()[patchi].poly();
+            const label b0 = pp.start() - nF;
+            forAll(pp, i)
+            {
+                const label b = b0 + i;
+                bCell[b] = pp.faceCells()[i];
+                bUType[b] = GS_ZERO_GRADIENT;
+                bPType[b] = GS_ZERO_GRADIENT;
+                bMagSf[b] = 1;
+                bDelta[b] = 0;
+                if (ctl.turbulence)
+                {
+                    bKType[b] = GS_ZERO_GRADIENT;
+                    bEpsType[b] = GS_ZERO_GRADIENT;
+                    bNutType[b] = GS_ZERO_GRADIENT;
+                }
+            }
+            Info<< "    " << fvp.name().c_str() << " (empty, " << pp.size()
+                << " faces): not solved, a 2D case" << endl;
+            continue;
+        }
         if
         (
             fvp.coupled()
@@ -1873,7 +1924,10 @@ void solveRegion
             if (conjugate)
             {
                 ectl.tolerance = coupledDict.lookupOrDefault<scalar>("conjugateTolerance", 1e-10);
-                ectl.relTol = 0;
+                // conjugateRelTol > 0: each outer iteration's solve stops at
+                // that fraction of its initial residual (or conjugateTolerance),
+                // as coupledSimpleFoam's; 0 solves to conjugateTolerance
+                ectl.relTol = coupledDict.lookupOrDefault<scalar>("conjugateRelTol", 0);
                 ectl.maxIter = coupledDict.lookupOrDefault<label>("conjugateMaxIter", 1000);
             }
             else
@@ -2081,6 +2135,9 @@ void solveRegion
                         continue;
                     }
                     const word t = pT.type();
+                    // a 2D case's empty patch has no faces: its slots keep
+                    // the zero-gradient default and add nothing
+                    if (t == "empty") continue;
                     int code = -1;
                     if (t == "fixedValue") code = GSE_FIXED_VALUE;
                     else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")
@@ -2121,6 +2178,9 @@ void solveRegion
                     const fvPatchScalarField& pT = T.boundaryField()[pi];
                     forAll(pT, i) Tb[b0 + i] = pT[i];
                     const word t = pT.type();
+                    // a 2D case's empty patch has no faces: its slots keep
+                    // the zero-gradient default and add nothing
+                    if (t == "empty") continue;
                     int code = -1;
                     if (t == "fixedValue") code = GSE_FIXED_VALUE;
                     else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")

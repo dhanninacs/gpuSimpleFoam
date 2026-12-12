@@ -31,12 +31,12 @@ cases.
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
 | Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
-| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`; `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not `empty` (2-D), `wedge`, `cyclic`, `cyclicAMI` or `processor` |
+| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not `wedge`, `cyclic`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
 | `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
 | `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>`, the same for both; `Gauss upwind` in a `foamMultiRun` fluid |
-| `div((nuEff*dev2(T(grad(U)))))` | `Gauss linear` (`div(((rho*nuEff)*dev2(T(grad(U)))))` in a `foamMultiRun` fluid) |
+| `div((nuEff*dev2(T(grad(U)))))` | Not needed. OpenFOAM 14 interpolates this term linearly and never reads the entry, so a case may leave it out or name it with `nu` or `rho*nuEff`; a scheme other than `Gauss linear` is reported as ignored |
 | Laplacians | `Gauss linear corrected`, `uncorrected` or `limited [corrected] <coefficient>`; the same for U and p (and k and epsilon) |
 | Interpolation | `linear` |
 | `fvModels` | one or more `porosityForce` with `DarcyForchheimer` (non-negative `d` and `f`, any uniform coordinate system); coefficients in `porosityForce`, `porosityForceCoeffs` or the model dictionary |
@@ -259,8 +259,8 @@ with `linearSolver AmgX`:
 | Laminar channel, graded 50x16x12, symmetryPlane, zero-gradient outlet | 29 / 29 | U 5.7e-15, p 7.4e-15 |
 | Duct, kEpsilon with wall functions, `inletOutlet` outlet, 8640 cells | 82 / 82 | U 3.4e-13, p 7.5e-14, k 2.6e-12, epsilon 3.9e-12 |
 
-coupledSimpleFoam's `porousBlockage` tutorial (front and back as `symmetryPlane`, as
-gpuSimpleFoam has no `empty`), at its own tolerances, coupledSimpleFoam 5a47b49 against the GPU
+coupledSimpleFoam's `porousBlockage` tutorial (front and back as `symmetryPlane`; `empty`
+patches came later), at its own tolerances, coupledSimpleFoam 5a47b49 against the GPU
 mode with gpuAMG (block AmgX gives the same):
 
 | Case | Outer iterations (CPU / GPU) | Inlet p, zone mean \|U\| | Largest difference / range | Wall time (CPU / GPU) |
@@ -298,6 +298,42 @@ faster AmgX smoother here. Linear solves: their wall time summed over the run, i
   262k cells and 60.4 s at 1M in the previous benchmark.
 - These runs shared the machine with an unrelated job using the CPU (load average 8.7), which
   the GPU-resident runs barely use.
+
+#### coupledSimpleFoam's tutorials on the GPU
+
+Each of coupledSimpleFoam's tutorials (b3c464f; all but finnedDuct are 2-D, with `empty`
+patches), as shipped except that `linearSolver` is
+removed (so the GPU uses gpuAMG), against coupledSimpleFoam on one core with its defaults. GPU:
+RTX 4000 Ada (Linux); wall time includes start-up, about 0.5 s on the GPU.
+
+| Tutorial | Cells | Outer iterations (CPU / GPU) | Largest difference / range | Wall time (CPU / GPU) |
+| --- | ---: | --- | --- | --- |
+| cavity | 4,096 | 12 / 12 | U 1.6e-11, p 3.6e-12 | 1.5 s / 1.1 s |
+| stripChannel | 10,920 | 36 / 35 | U 1.4e-4, p 1.5e-5 | 2.0 s / 2.0 s |
+| finnedDuct | 12,048 | 22 / 22 | U 4.1e-6, p 3.8e-7 | 1.6 s / 1.4 s |
+| porousBlockage | 2,048 | 32 / 32 | U 3.5e-9, p 3.1e-9 | 1.3 s / 1.4 s |
+| functionObjects | 480 | 33 / 32 | U 4.7e-6, p 1.1e-5 | 0.3 s / 1.9 s |
+| heatedDuct (energy) | 8,000 | 16 / 11 | U 2.5e-6, p 2.3e-6, T 8.4e-7 | 1.0 s / 2.6 s |
+| foamMultiRunHeatedDuct (3 regions) | 124,800 | 15 / 15 | fields not compared (binary) | 21 s / 9 s |
+| stripChannelRAS | | | refused: kOmegaSST (kEpsilon or realizableKE only) | |
+| cyclicConjugate | | | refused: `cyclic` patches | |
+
+The differences are at the outer-iteration tolerance (the two solvers stop on slightly different
+iterations), not a different answer. On meshes this small the GPU has no advantage: start-up and
+the fixed cost of each solve dominate. These changes made the table possible, or cheaper:
+
+- **`empty` patches** (2-D cases) are accepted and left unsolved, as OpenFOAM does. Before, a
+  2-D case was refused.
+- **`div((nuEff*dev2(T(grad(U)))))` is no longer required.** OpenFOAM 14 interpolates that term
+  linearly and never reads the entry, so a case without it ran under `foamRun` and was refused
+  here. A scheme other than `Gauss linear` is reported as ignored.
+- **An unsupported RAS model is refused at start-up** with its name. A kOmegaSST case used to
+  stop later with an unhelpful parse error.
+- **The block AMG cycle is replayed as a CUDA graph**, one launch instead of dozens of small
+  kernels per cycle, at about 10 us a launch on WSL2 and Windows. stripChannel went from
+  3.1 s to 2.0 s with identical fields.
+- **The energy solve keeps its AmgX solver** between outer iterations: heatedDuct's T solve went
+  from 0.15 s to 0.08 s an iteration.
 
 #### Energy and conjugate heat transfer on the GPU
 
@@ -343,8 +379,13 @@ In the 553k-cell conjugate run, both sides used block AmgX for p-U (DILU smoothe
 was coupledSimpleFoam's AmgX backend, plus its serial Eigen BiCGSTAB for the fluid-solid
 temperature system, on a machine shared with an 8-rank job. With the gpuAMG default, the GPU run
 took 35 s. Of that, the temperature solve is 1.1-2.0 s per outer iteration, its assembly 2 ms
-and the p-U solve 0.3-0.4 s. The temperature solve builds a new AmgX hierarchy every iteration,
-so reusing it is the next speed-up.
+and the p-U solve 0.3-0.4 s. The temperature solve built a new AmgX solver every iteration.
+It now keeps one and re-sets it up on the new coefficients; that alone saved little at this size,
+where the solve is 70-160 AmgX iterations to `conjugateTolerance` 1e-10 every outer iteration.
+`conjugateRelTol` (as in coupledSimpleFoam; it was ignored on the GPU before) stops each solve
+at a fraction of its initial residual instead: on the same slab, unsheared, `conjugateRelTol 0.01`
+took the run from 64 s to **33 s**, with the same 17 outer iterations and every field within
+5e-10 of its range of the `conjugateTolerance` run. It is recommended for large conjugate cases.
 The sheared case found a bug in the coupled mode's boundary Rhie-Chow term, now fixed: on a
 non-orthogonal boundary face it used `Cf - C` where OpenFOAM uses the patch-normal part of it,
 `n (n . (Cf - C))`, which moved U and p by 7e-4 of their range on that mesh (an orthogonal mesh
