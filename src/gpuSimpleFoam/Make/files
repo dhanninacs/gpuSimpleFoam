@@ -1,3 +1,6 @@
+amgxCommon.C
+conjugateEnergy.C
+multiRegionCase.C
 gpuSimpleFoam.C
 
 EXE = $(FOAM_USER_APPBIN)/gpuSimpleFoam

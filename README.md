@@ -27,16 +27,16 @@ cases.
 
 | | Supported |
 | --- | --- |
-| Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid`; or coupled p-U with a `COUPLED` dictionary ([below](#coupled-p-u-on-the-gpu-experimental)) |
+| Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid`; or coupled p-U with a `COUPLED` dictionary ([below](#coupled-p-u-on-the-gpu-experimental)); or a `foamMultiRun` conjugate case, unchanged ([below](#foammultirun-cases-unchanged)) |
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
-| Viscosity | `viscosityModel constant` |
+| Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
 | Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`; `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not `empty` (2-D), `wedge`, `cyclic`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
 | `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
-| `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>`, the same for both |
-| `div((nuEff*dev2(T(grad(U)))))` | `Gauss linear` |
+| `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>`, the same for both; `Gauss upwind` in a `foamMultiRun` fluid |
+| `div((nuEff*dev2(T(grad(U)))))` | `Gauss linear` (`div(((rho*nuEff)*dev2(T(grad(U)))))` in a `foamMultiRun` fluid) |
 | Laplacians | `Gauss linear corrected`, `uncorrected` or `limited [corrected] <coefficient>`; the same for U and p (and k and epsilon) |
 | Interpolation | `linear` |
 | `fvModels` | one or more `porosityForce` with `DarcyForchheimer` (non-negative `d` and `f`, any uniform coordinate system); coefficients in `porosityForce`, `porosityForceCoeffs` or the model dictionary |
@@ -47,10 +47,10 @@ cases.
 
 | Field | Supported |
 | --- | --- |
-| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity` |
-| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane` |
-| `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `kqRWallFunction` |
-| `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `epsilonWallFunction` |
+| `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value) and `pressureInletOutletVelocity` (as `inletOutlet` with zero inflow velocity, with a notice) |
+| `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`; in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
+| `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction` |
+| `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `turbulentEpsilon` (its value from the start velocity), `epsilonWallFunction` |
 | `nut` | `calculated`, `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
 
 A wall-function patch needs the k, epsilon and nut wall functions together, and every
@@ -235,8 +235,16 @@ coupledSimpleFoam case runs unchanged with `gpuSimpleFoam` in place of `coupledS
   controller with gain `limitMagGain` (default 0.3), printed every outer iteration.
 - **Energy and conjugate heat transfer, as coupledSimpleFoam** (`solveEnergy yes`, optionally
   `solidRegions (...)`): see [below](#energy-and-conjugate-heat-transfer-on-the-gpu).
+- **Pseudo-time damping, on by default** as in coupledSimpleFoam with an iterative linear
+  solver: `V/dtau` on the momentum diagonal and `V/dtau U_old` on the right-hand side, with
+  `dtau = pseudoCo h / max(|U|, 0.05 Uref)`, `h = V^(1/3)`, `pseudoCo` default 10 and `Uref`
+  the largest |U| (or `pseudoUref`). It is left out of the Rhie-Chow `Df`, so the converged
+  answer does not depend on it. On a 262k-cell lid-driven cube at Re 400 the GPU coupled mode
+  converges in 62 outer iterations with it and does not converge in 300 without; on the
+  conjugate slab both take 11 and agree to 1e-7 of each field's range (the residual
+  tolerance). `pseudoTransient no` turns it off; the comparisons below were made without it.
 - **Not in the GPU coupled mode yet** (the run stops and says so): `transient`,
-  `pseudoTransient`, `rhieChowFactor` other than 1,
+  `rhieChowFactor` other than 1,
   `amgxPrecision mixed`. `adaptiveTolerance`, `pcReuseInterval`
   and `relTolReduction` are read and ignored, and a `linearSolver` other than gpuAMG or AmgX is
   replaced by gpuAMG; each prints a notice. The SIMPLE mode's support matrix applies otherwise.
@@ -341,6 +349,57 @@ The sheared case found a bug in the coupled mode's boundary Rhie-Chow term, now 
 non-orthogonal boundary face it used `Cf - C` where OpenFOAM uses the patch-normal part of it,
 `n (n . (Cf - C))`, which moved U and p by 7e-4 of their range on that mesh (an orthogonal mesh
 is unaffected).
+
+#### foamMultiRun cases, unchanged
+
+A case set up for OpenFOAM's `foamMultiRun` (a `regionSolvers` dictionary in `controlDict`, with
+`fluid` and `solid` regions) runs with `gpuSimpleFoam` and no `-region`, as with
+[coupledSimpleFoam](https://github.com/dhanninacs/coupledSimpleFoam): no file of the case needs
+to change, and no `COUPLED` dictionary is needed.
+
+- **One or more fluid regions, any number of solids.** Each fluid's flow is solved on the GPU in
+  the coupled mode, one fluid after the other; then the temperature of every region, fluids and
+  solids together, is solved as one system. With `rhoConst` and constant transport the flow does
+  not depend on the temperature, so this is the same answer as solving everything together.
+- **Read from the case:** each fluid's `thermoType` (`rhoConst`, `const` transport, `hConst`
+  thermo: `nu = mu/rho`, `Pr = Cp mu/kappa`, `rhoCp`), `Prt` from its
+  `thermophysicalTransport`, each solid's `kappa` and `rho Cp`, `coupledTemperature` interfaces
+  between any two regions, and `heatSource` fvModels in solids. `p_rgh` stands in for p (its
+  fixed-value patches stay fixed, the others become zero-gradient), and the results are written
+  back as foamMultiRun writes them: `p_rgh` and `p` in Pa, `phi` as a mass flux, and `alphat` in a
+  turbulent fluid, so OpenFOAM's own post-processing (`foamPostProcess -solver fluid -region
+  <fluid> -func wallHeatFlux`) reads them.
+- **Not in it yet:** temperature-dependent properties, radiation, wall layers and any other
+  `fvModels`; the run stops and says which. A transient case is solved to its steady state, with
+  a notice.
+- **Tutorial:** [tutorials/foamMultiRunHeatedDuct](tutorials/foamMultiRunHeatedDuct) copies
+  OpenFOAM's own `multiRegion/CHT/heatedDuct` (a water channel, an aluminium wall and a 525 W
+  heater), meshes it and runs gpuSimpleFoam on it; the heat crossing into the water equals the
+  heater's 525 W. It converges in 15 outer iterations, as coupledSimpleFoam does.
+
+Checked on OpenFOAM's `multiRegion/CHT/shellAndTubeHeatExchanger` (two water streams, `shell`
+and `tube`, and one `solid`; 1.13M cells, kEpsilon, up to 65 degrees non-orthogonality), against
+coupledSimpleFoam (current `main` plus this change) on 8 CPU ranks and its AmgX build on one GPU:
+
+| Run | Outer iterations (shell / tube) | Heat, shell to tube | Wall time |
+| --- | --- | ---: | ---: |
+| coupledSimpleFoam, PETSc, 8 ranks | 208 / 355 | 10,625.6 W | 1110 s |
+| coupledSimpleFoam, AmgX build, 1 GPU | 208 / 353 | 10,625.6 W | 1830 s |
+| **gpuSimpleFoam, 1 GPU** | 221 / 385 | 10,625.9 W | **713 s** |
+
+- **Agreement with coupledSimpleFoam:** the largest temperature difference is 0.17 K in the shell
+  (rms 0.005 K), 0.014 K in the tube and 0.005 K in the solid; U differs by at most 5e-4 of its
+  maximum. The two coupledSimpleFoam runs differ from each other by about as much.
+- **Against foamMultiRun:** coupledSimpleFoam's result, given to steady foamMultiRun as a start,
+  moved by at most 41 K in nearly stagnant shell cells (rms 2.7 K) over 500 more of its
+  iterations; the heat transferred matched to 0.12% (10,638 W).
+- **OpenFOAM reads the result:** `foamPostProcess -solver fluid -func wallHeatFlux` on the
+  written fields gives 10,625.8 W through `shell_to_solid` and `tube_to_solid` alike, the heat
+  gpuSimpleFoam reported for that run.
+- **The first shell solves use block AmgX:** on this mesh the first gpuAMG solve does not
+  converge, so the run switches to block AmgX (DILU) for the rest, with a warning.
+- All three runs shared the machine with an unrelated 8-rank job, so the times compare with
+  each other only roughly.
 
 ## solver gpuAMG for any OpenFOAM solver
 

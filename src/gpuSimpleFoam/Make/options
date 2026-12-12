@@ -6,19 +6,35 @@
 GS_LIBDIR ?= $(FOAM_USER_LIBBIN)
 GS_RPATH ?= -Wl,-rpath,$(GS_LIBDIR)
 
+# foamMultiRun cases: the temperature of every region in one system
+# (conjugateEnergy, shared with coupledSimpleFoam), solved with AmgX on the
+# GPU; Eigen is its CPU fallback (conjugateSolver Eigen). Its assembly loops
+# are OpenMP-parallel (-fopenmp), as in coupledSimpleFoam.
+#   AMGX_DIR    the AmgX install prefix Allwmake builds libgpuSimple against
+#   AMGX_RPATH  run-time path to libamgxsh; set AMGX_RPATH= (empty) for a
+#               Windows build, where amgxsh.dll is found beside the executable
+#   EIGEN_INC   include flag for the Eigen 3 headers
+EIGEN_INC ?= -I/usr/include/eigen3
+AMGX_RPATH ?= -Wl,-rpath,$(AMGX_DIR)/lib
+
 EXE_INC = \
+    -fopenmp \
     -I$(LIB_SRC)/MomentumTransportModels/momentumTransportModels/lnInclude \
     -I$(LIB_SRC)/MomentumTransportModels/incompressible/lnInclude \
     -I$(LIB_SRC)/physicalProperties/lnInclude \
     -I$(LIB_SRC)/finiteVolume/lnInclude \
     -I$(LIB_SRC)/meshTools/lnInclude \
-    -I$(LIB_SRC)/atmosphericModels/lnInclude
+    -I$(LIB_SRC)/atmosphericModels/lnInclude \
+    $(EIGEN_INC) \
+    -DHAVE_AMGX -I$(AMGX_DIR)/include
 
 EXE_LIBS = \
+    -fopenmp \
     -lmomentumTransportModels \
     -lincompressibleMomentumTransportModels \
     -lphysicalProperties \
     -lfiniteVolume \
     -lmeshTools \
     -latmosphericModels \
-    -L$(GS_LIBDIR) -lgpuSimple $(GS_RPATH)
+    -L$(GS_LIBDIR) -lgpuSimple $(GS_RPATH) \
+    -L$(AMGX_DIR)/lib -lamgxsh $(AMGX_RPATH)

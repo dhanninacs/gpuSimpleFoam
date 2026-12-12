@@ -55,6 +55,11 @@ Description
 #include "mixedFvPatchFields.H"
 #include "coordinateSystem.H"
 #include "viscosityModel.H"
+#include "multiRegionCase.H"
+#include "conjugateEnergy.H"
+#include "uniformDimensionedFields.H"
+#include "zeroGradientFvPatchFields.H"
+#include "fixedValueFvPatchFields.H"
 #include "incompressibleMomentumTransportModel.H"
 #include "nutWallFunctionFvPatchScalarField.H"
 #include "nutkRoughWallFunctionFvPatchScalarField.H"
@@ -148,6 +153,8 @@ int turbCode(const word& type, const word& field, const word& patch)
     (
         (field == "k" && type == "atmosphericBoundaryLayerTurbulentKineticEnergy")
      || (field == "epsilon" && type == "atmosphericBoundaryLayerTurbulentEpsilon")
+     || (field == "k" && type == "turbulentKineticEnergy")
+     || (field == "epsilon" && type == "turbulentEpsilon")
     )
     {
         return GS_INLET_OUTLET;
@@ -205,6 +212,17 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
     {
         return GS_INLET_OUTLET;
     }
+    // foamMultiRun inlets and outlets: the velocity of a flow-rate inlet is a
+    // fixed value (rho is constant), and a pressure inlet-outlet takes the
+    // inletOutlet form, zero velocity on inflow (see the notice it prints)
+    if (vector && type == "flowRateInletVelocity")
+    {
+        return GS_FIXED_VALUE;
+    }
+    if (vector && type == "pressureInletOutletVelocity")
+    {
+        return GS_INLET_OUTLET;
+    }
     refuse(string("the boundary condition ") + type + " on " + field + " at patch " + patch);
     return -1;
 }
@@ -212,18 +230,38 @@ int bcCode(const word& type, const char* field, const bool vector, const word& p
 } // anonymous namespace
 
 
-int main(int argc, char *argv[])
+namespace
 {
-    #include "addRegionOption.H"
-    #include "setRootCase.H"
-    #include "createTime.H"
-    // The mesh of -region <name> (the fluid region of a conjugate case), else
-    // the default region, as coupledSimpleFoam
-    #include "setRegionName.H"
-    Foam::fvMesh mesh
-    (
-        Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
-    );
+
+//- What the flow solve of a foamMultiRun fluid region hands to the
+//  temperature solve
+struct fluidFlowResult
+{
+    explicit fluidFlowResult(const scalar t)
+    :
+        finalTime(t),
+        iterations(0),
+        converged(false)
+    {}
+    const scalar finalTime;
+    label iterations;
+    bool converged;
+    autoPtr<surfaceScalarField> phi;
+    autoPtr<volScalarField> alphaEff;
+};
+
+
+//- The whole solve of one mesh.  flowOnly: a fluid region of a foamMultiRun
+//  case, its flow only, written at flowOnly->finalTime.
+void solveRegion
+(
+    argList& args,
+    Time& runTime,
+    fvMesh& mesh,
+    multiRegionCase& mr,
+    fluidFlowResult* flowOnly
+)
+{
 
     // The momentum transport model constructs OpenFOAM's fvConstraints from
     // system/fvConstraints. foamRun gets the constraint types from the solver
@@ -231,11 +269,84 @@ int main(int argc, char *argv[])
     // alone is dropped on Windows and the type table is empty at run time.
     libs.open("libfvConstraints.so");
 
-    Info<< "Reading field p\n" << endl;
-    volScalarField p
+    // The kinematic pressure p.  A foamMultiRun fluid region (a thermoType
+    // in its physicalProperties) carries p_rgh in Pa instead, as in
+    // coupledSimpleFoam: p is p_rgh/rho, each fixed-value p_rgh patch stays
+    // fixedValue and every other patch becomes zeroGradient (fixedFluxPressure
+    // with no gravity), and p_rgh and p are written back in Pa
+    autoPtr<volScalarField> pPtr;
+    autoPtr<volScalarField> p_rghPtr;
+    const dimensionedScalar rhoFluid("rho", dimDensity, mr.rho);
+    if (mr.thermoFluid)
+    {
+        Info<< "Reading field p_rgh\n" << endl;
+        p_rghPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject("p_rgh", runTime.name(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE),
+                mesh
+            )
+        );
+        const volScalarField& prgh = p_rghPtr();
+        wordList types(mesh.boundary().size());
+        forAll(types, pi)
+        {
+            if (mesh.boundary()[pi].constraint())
+            {
+                types[pi] = mesh.boundary()[pi].type();
+            }
+            else if (prgh.boundaryField()[pi].fixesValue())
+            {
+                types[pi] = fixedValueFvPatchScalarField::typeName;
+            }
+            else
+            {
+                types[pi] = zeroGradientFvPatchScalarField::typeName;
+            }
+        }
+        pPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject("p", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE),
+                prgh/rhoFluid,
+                types
+            )
+        );
+    }
+    else
+    {
+        Info<< "Reading field p\n" << endl;
+        pPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject("p", runTime.name(), mesh, IOobject::MUST_READ, IOobject::AUTO_WRITE),
+                mesh
+            )
+        );
+    }
+    volScalarField& p = pPtr();
+
+    // A registered density, so that a mass-flow-rate inlet finds rho
+    autoPtr<volScalarField> rhoFieldPtr;
+    if (mr.thermoFluid)
+    {
+        rhoFieldPtr.reset
+        (
+            new volScalarField
+            (
+                IOobject("rho", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE),
+                mesh,
+                rhoFluid
+            )
+        );
+    }
+    const uniformDimensionedVectorField gField
     (
-        IOobject("p", runTime.name(), mesh, IOobject::MUST_READ, IOobject::AUTO_WRITE),
-        mesh
+        IOobject("g", runTime.constant(), mesh, IOobject::READ_IF_PRESENT, IOobject::NO_WRITE, false),
+        dimensionedVector(dimAcceleration, Zero)
     );
 
     Info<< "Reading field U\n" << endl;
@@ -245,7 +356,55 @@ int main(int argc, char *argv[])
         mesh
     );
 
-    #include "createPhi.H"
+    // The face flux: read if present, else computed from U.  A foamMultiRun
+    // fluid region always computes it, since the phi on disk there is a mass
+    // flux (kg/s), foamMultiRun's or this solver's own (written below)
+    Info<< "Reading/calculating face flux field phi\n" << endl;
+    surfaceScalarField phi
+    (
+        IOobject
+        (
+            "phi",
+            runTime.name(),
+            mesh,
+            mr.thermoFluid ? IOobject::NO_READ : IOobject::READ_IF_PRESENT,
+            IOobject::AUTO_WRITE
+        ),
+        fvc::flux(U)
+    );
+
+    // A foamMultiRun fluid region's phi is a mass flux (kg/s), as foamMultiRun
+    // and its post-processing read it: the kinematic phi is not written, and
+    // writeMultiRegionPressure() writes rho*phi in its place, with p_rgh and p
+    if (mr.thermoFluid)
+    {
+        phi.writeOpt() = IOobject::NO_WRITE;
+    }
+    auto writeMultiRegionPressure = [&]()
+    {
+        if (!p_rghPtr.valid())
+        {
+            return;
+        }
+        volScalarField& prgh = p_rghPtr();
+        prgh.primitiveFieldRef() = rhoFluid.value()*p.primitiveField();
+        forAll(prgh.boundaryField(), pi)
+        {
+            prgh.boundaryFieldRef()[pi] == rhoFluid.value()*p.boundaryField()[pi];
+        }
+        prgh.write();
+        surfaceScalarField
+        (
+            IOobject("phi", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+            rhoFluid*phi
+        ).write();
+        volScalarField pPa
+        (
+            IOobject("p", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+            prgh + rhoFluid*(gField & mesh.C())
+        );
+        pPa.write();
+    };
 
     // ------------------------------------------------------------- checks
     const IOdictionary schemes
@@ -256,7 +415,15 @@ int main(int argc, char *argv[])
     {
         const dictionary& d = schemes.subDict("ddtSchemes");
         const string s = entryText(d, "ddt(U)");
-        if (s != "steadyState")
+        if (s != "steadyState" && mr.active)
+        {
+            notice
+            (
+                "ignored",
+                "ddt(U) " + s + ": a foamMultiRun case is solved for its steady state"
+            );
+        }
+        else if (s != "steadyState")
         {
             refuse("ddt scheme '" + s + "' (steady only)");
         }
@@ -338,8 +505,10 @@ int main(int argc, char *argv[])
             {
                 const string sc = entryText(d, "div(phi," + f + ")");
                 int conv;
-                if (sc == "bounded Gauss upwind")
+                if (sc == "bounded Gauss upwind" || (mr.active && sc == "Gauss upwind"))
                 {
+                    // foamMultiRun's compressible k and epsilon equations
+                    // carry no bounded term; the converged answer is the same
                     conv = 1;
                 }
                 else
@@ -391,10 +560,16 @@ int main(int argc, char *argv[])
             }
         }
 
-        const string t = entryText(d, "div((nuEff*dev2(T(grad(U)))))");
+        const word devKey
+        (
+            mr.active && !d.found("div((nuEff*dev2(T(grad(U)))))")
+          ? "div(((rho*nuEff)*dev2(T(grad(U)))))"
+          : "div((nuEff*dev2(T(grad(U)))))"
+        );
+        const string t = entryText(d, devKey);
         if (t != "Gauss linear")
         {
-            refuse("scheme '" + t + "' for div((nuEff*dev2(T(grad(U)))))");
+            refuse("scheme '" + t + "' for " + devKey);
         }
     }
     {
@@ -507,12 +682,20 @@ int main(int argc, char *argv[])
         (
             IOobject("physicalProperties", runTime.constant(), mesh, IOobject::MUST_READ, IOobject::NO_WRITE, false)
         );
-        const word vm(pp.lookupOrDefault<word>("viscosityModel", "constant"));
-        if (vm != "constant")
+        if (mr.thermoFluid)
         {
-            refuse("viscosityModel " + vm);
+            // a foamMultiRun fluid: its constant nu = mu/rho
+            ctl.nu = mr.mu/mr.rho;
         }
-        ctl.nu = dimensionedScalar("nu", dimensionSet(0, 2, -1, 0, 0), pp).value();
+        else
+        {
+            const word vm(pp.lookupOrDefault<word>("viscosityModel", "constant"));
+            if (vm != "constant")
+            {
+                refuse("viscosityModel " + vm);
+            }
+            ctl.nu = dimensionedScalar("nu", dimensionSet(0, 2, -1, 0, 0), pp).value();
+        }
     }
 
     std::vector<int> limCell;
@@ -659,10 +842,11 @@ int main(int argc, char *argv[])
     // ------------------------------------------------- solution controls
     // COUPLED in fvSolution: coupledSimpleFoam's coupled p-U algorithm,
     // resident on the GPU, instead of SIMPLE (SIMPLE is then optional)
-    const bool coupledMode = mesh.solution().found("COUPLED");
+    // A foamMultiRun case always runs the coupled mode
+    const bool coupledMode = mesh.solution().found("COUPLED") || mr.active;
     const dictionary emptyDict;
     const dictionary& coupledDict =
-        coupledMode ? mesh.solution().subDict("COUPLED") : emptyDict;
+        mesh.solution().found("COUPLED") ? mesh.solution().subDict("COUPLED") : emptyDict;
     const dictionary& simple =
         !coupledMode || mesh.solution().found("SIMPLE")
       ? mesh.solution().subDict("SIMPLE") : emptyDict;
@@ -735,8 +919,10 @@ int main(int argc, char *argv[])
     }
 
     scalar resU = -1, resP = -1, resK = -1, resEps = -1, resT = -1;
+    // flowOnly: the temperature of a foamMultiRun case is solved afterwards,
+    // every region in one system (solveMultiRegion)
     const bool solveEnergy =
-        coupledMode && coupledDict.lookupOrDefault<Switch>("solveEnergy", false);
+        !flowOnly && coupledMode && coupledDict.lookupOrDefault<Switch>("solveEnergy", false);
     const dictionary& controlDict = coupledMode ? coupledDict : simple;
     if (coupledMode)
     {
@@ -891,7 +1077,8 @@ int main(int argc, char *argv[])
             "adaptiveTolerance", "pcReuseInterval", "amgxReuse", "relTolReduction",
             "limitMagImplicit", "limitMagGain", "amgxVerbose", "Pr", "Prt", "rhoCp",
             "conjugateSolver", "conjugateTolerance", "conjugateMaxIter",
-            "conjugateSmoother", "conjugateRelTol"
+            "conjugateSmoother", "conjugateRelTol", "pseudoCo", "pseudoUref",
+            "nEnergyIterations"
         };
         forAllConstIter(dictionary, coupledDict, iter)
         {
@@ -905,10 +1092,6 @@ int main(int argc, char *argv[])
         if (coupledDict.lookupOrDefault<Switch>("transient", false))
         {
             refuse("COUPLED transient yes (the GPU coupled mode is steady)");
-        }
-        if (coupledDict.lookupOrDefault<Switch>("pseudoTransient", false))
-        {
-            refuse("COUPLED pseudoTransient yes");
         }
         if (!solveEnergy && coupledDict.found("solidRegions"))
         {
@@ -942,6 +1125,18 @@ int main(int argc, char *argv[])
         cctl.limitMagImplicit =
             coupledDict.lookupOrDefault<Switch>("limitMagImplicit", true) ? 1 : 0;
         cctl.limitMagGain = coupledDict.lookupOrDefault<scalar>("limitMagGain", 0.3);
+        // pseudo-time damping, as coupledSimpleFoam with an iterative linear
+        // solver (its case-aware default): on unless the case sets
+        // pseudoTransient no; pseudoCo 10, Uref max |U| unless pseudoUref
+        const bool pseudoTransient =
+            coupledDict.lookupOrDefault<Switch>("pseudoTransient", true);
+        cctl.pseudoCo =
+            pseudoTransient ? coupledDict.lookupOrDefault<scalar>("pseudoCo", 10.0) : 0.0;
+        cctl.pseudoUref = coupledDict.lookupOrDefault<scalar>("pseudoUref", 0.0);
+        if (pseudoTransient && cctl.pseudoCo <= 0)
+        {
+            refuse("COUPLED pseudoCo " + Foam::name(cctl.pseudoCo) + " (must be positive)");
+        }
         if (ctl.limitMag && cctl.limitMagImplicit)
         {
             Info<< "limitMag: implicit on "
@@ -1042,7 +1237,17 @@ int main(int argc, char *argv[])
         Info<< "Coupled p-U on the GPU: " << smText.c_str()
             << ", relTol " << cctl.relTol << ", maxLinearIter " << cctl.maxIter
             << ", " << nOuterIterations << " outer iterations at most, pressure level "
-            << levelText.c_str() << nl << endl;
+            << levelText.c_str() << ", pseudo-time damping ";
+        if (cctl.pseudoCo > 0)
+        {
+            Info<< "pseudoCo " << cctl.pseudoCo;
+            if (cctl.pseudoUref > 0) Info<< ", Uref " << cctl.pseudoUref;
+        }
+        else
+        {
+            Info<< "off";
+        }
+        Info<< nl << endl;
     }
 
     // ------------------------------------------------------------ the mesh
@@ -1068,17 +1273,48 @@ int main(int argc, char *argv[])
         }
     }
 
+    // a flow-rate inlet takes its value from the mass flow and rho: evaluate
+    // it, and the flux with it
+    if (mr.thermoFluid)
+    {
+        U.correctBoundaryConditions();
+        phi = fvc::flux(U);
+    }
+
     // kEpsilon: OpenFOAM's own model gives the initial k, epsilon and nut
     // (validate()), the wall distances and the wall-function constants
     autoPtr<viscosityModel> viscosity;
+    autoPtr<Foam::viscosity> multiRegionViscosity;
     autoPtr<incompressible::momentumTransportModel> turbulence;
     std::vector<int> bKType, bEpsType, bNutType, wallCell;
     std::vector<double> bKRef, bEpsRef, bY, bZ0, bCs;
     if (ctl.turbulence)
     {
-        viscosity = viscosityModel::New(mesh);
-        turbulence = incompressible::momentumTransportModel::New(U, phi, viscosity());
+        if (mr.thermoFluid)
+        {
+            multiRegionViscosity.reset(new constantNuViscosity(mesh, mr.mu/mr.rho));
+            turbulence = incompressible::momentumTransportModel::New(U, phi, multiRegionViscosity());
+        }
+        else
+        {
+            viscosity = viscosityModel::New(mesh);
+            turbulence = incompressible::momentumTransportModel::New(U, phi, viscosity());
+        }
         turbulence->validate();
+        // inlet k and epsilon computed from the inlet velocity
+        // (turbulentKineticEnergy, turbulentEpsilon): evaluate them
+        for (const char* fName : {"k", "epsilon"})
+        {
+            volScalarField& fld = mesh.lookupObjectRef<volScalarField>(fName);
+            forAll(fld.boundaryField(), pi)
+            {
+                const word t(fld.boundaryField()[pi].type());
+                if (t == "turbulentKineticEnergy" || t == "turbulentEpsilon")
+                {
+                    fld.boundaryFieldRef()[pi].evaluate();
+                }
+            }
+        }
         bKType.resize(nB); bEpsType.resize(nB); bNutType.resize(nB);
         bKRef.assign(nB, 0); bEpsRef.assign(nB, 0); bY.assign(nB, 0);
         bZ0.assign(nB, 0);
@@ -1120,7 +1356,20 @@ int main(int argc, char *argv[])
             Info<< bcLine.c_str() << endl;
         }
         vectorField URef(U.boundaryField()[patchi]);
-        if (uType == GS_INLET_OUTLET)
+        if (U.boundaryField()[patchi].type() == "pressureInletOutletVelocity")
+        {
+            // zero velocity on inflow; OpenFOAM's condition keeps the normal
+            // component of an inflow (directionMixed), so this differs only
+            // where the patch has backflow
+            URef = Zero;
+            notice
+            (
+                "approximated",
+                "U pressureInletOutletVelocity at " + fvp.name()
+              + ": inletOutlet with zero inflow velocity"
+            );
+        }
+        else if (uType == GS_INLET_OUTLET)
         {
             URef = refCast<const mixedFvPatchVectorField>
             (
@@ -1695,6 +1944,7 @@ int main(int argc, char *argv[])
                 nSolidCells = off - nC;
 
                 // interfaces, matched by face centre (conjugateEnergy::matchInterfaces)
+                const word regionName(mesh.name());
                 forAll(solids, si)
                 {
                     const word sName = solids[si].name();
@@ -2001,7 +2251,10 @@ int main(int argc, char *argv[])
                     << " iterations" << nl << endl;
                 unpack();
                 unpackEnergy();
-                runTime.writeNow();
+                if (!flowOnly)
+                {
+                    runTime.writeNow();
+                }
                 runTime.functionObjects().execute();
                 Info<< "ExecutionTime = " << runTime.elapsedCpuTime() << " s"
                     << "  ClockTime = " << runTime.elapsedClockTime() << " s"
@@ -2145,7 +2398,11 @@ int main(int argc, char *argv[])
                 unpack();
                 unpackEnergy();
             }
-            if (last)
+            if (flowOnly)
+            {
+                // written once, at the end (solveMultiRegion)
+            }
+            else if (last)
             {
                 runTime.writeNow();
             }
@@ -2167,13 +2424,50 @@ int main(int argc, char *argv[])
             {
                 unpack();
                 unpackEnergy();
-                runTime.writeNow();
+                if (!flowOnly)
+                {
+                    runTime.writeNow();
+                }
             }
+        }
+        if (flowOnly)
+        {
+            // this fluid's flow at the common final time, and what the
+            // temperature solve needs from it
+            unpack();
+            runTime.setTime(flowOnly->finalTime, runTime.timeIndex());
+            runTime.writeNow();
+            writeMultiRegionPressure();
+            if (mr.thermoFluid && ctl.turbulence)
+            {
+                mr.writeAlphat(mesh, mesh.lookupObject<volScalarField>("nut"));
+            }
+            flowOnly->iterations = iter;
+            flowOnly->converged = converged;
+            flowOnly->phi.reset
+            (
+                new surfaceScalarField
+                (
+                    IOobject("phi", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                    phi
+                )
+            );
+            const scalar Prt = mr.hasPrt ? mr.Prt : 0.85;
+            volScalarField alpha
+            (
+                IOobject("alphaEff", runTime.name(), mesh, IOobject::NO_READ, IOobject::NO_WRITE, false),
+                mesh,
+                dimensionedScalar(dimensionSet(0, 2, -1, 0, 0), ctl.nu/mr.Pr)
+            );
+            if (ctl.turbulence)
+            {
+                alpha += mesh.lookupObject<volScalarField>("nut")/Prt;
+            }
+            flowOnly->alphaEff.reset(new volScalarField(alpha));
         }
         runTime.functionObjects().end();
         gsDestroy(gs);
-        Info<< "End\n" << endl;
-        return 0;
+        return;
     }
 
     // --------------------------------------------------------------- loop
@@ -2314,7 +2608,147 @@ int main(int argc, char *argv[])
     }
 
     gsDestroy(gs);
+}
 
+
+//- A case laid out for foamMultiRun (regionSolvers in controlDict): each
+//  fluid region's flow on the GPU in turn (constant properties and no
+//  buoyancy: the flow does not depend on T), then the temperature of every
+//  region in one system, solved with AmgX on the GPU (coupledSimpleFoam's
+//  conjugateEnergy)
+void solveMultiRegion(argList& args, Time& runTime, multiRegionCase& mr)
+{
+    const wordList names(mr.fluids);
+    const label nF = names.size();
+    Info<< "foamMultiRun case: the flow of each fluid region " << names
+        << " on the GPU in turn, then the temperature of every region as one"
+        << " system. Results are written at endTime ("
+        << runTime.endTime().value() << ")." << nl << endl;
+
+    const scalar startTime = runTime.value();
+    const label startIndex = runTime.timeIndex();
+    const scalar finalTime = runTime.endTime().value();
+
+    PtrList<fvMesh> meshes(nF);
+    PtrList<volScalarField> Ts(nF);
+    scalarList rhoCps(nF, 1.0);
+    forAll(names, f)
+    {
+        Info<< "Create mesh " << names[f] << " for time = " << runTime.name() << nl << endl;
+        meshes.set(f, new fvMesh(IOobject(names[f], runTime.name(), runTime, IOobject::MUST_READ)));
+        Ts.set
+        (
+            f,
+            new volScalarField
+            (
+                IOobject("T", runTime.name(), meshes[f], IOobject::MUST_READ, IOobject::AUTO_WRITE),
+                meshes[f]
+            )
+        );
+        mr.selectFluid(runTime, names[f]);
+        rhoCps[f] = mr.thermoFluid ? mr.rho*mr.Cp : 1.0;
+    }
+
+    // The temperature system first: it reads the solid regions, which the
+    // fluids' mapped interface patches look up during the flow solve
+    dictionary energyDict
+    (
+        meshes[0].solution().found("COUPLED")
+      ? meshes[0].solution().subDict("COUPLED")
+      : dictionary::null
+    );
+    if (!energyDict.found("solidRegions"))
+    {
+        energyDict.add("solidRegions", mr.solids);
+    }
+    if (!energyDict.found("conjugateSolver"))
+    {
+        energyDict.add("conjugateSolver", word("AmgX"));
+    }
+    UPtrList<fvMesh> fluidMeshes(nF);
+    UPtrList<volScalarField> fluidTs(nF);
+    forAll(names, f)
+    {
+        fluidMeshes.set(f, &meshes[f]);
+        fluidTs.set(f, &Ts[f]);
+    }
+    conjugateEnergy energy(fluidMeshes, fluidTs, rhoCps, energyDict);
+
+    PtrList<fluidFlowResult> flows(nF);
+    label maxIter = 0;
+    forAll(names, f)
+    {
+        Info<< "======== fluid region " << names[f] << ": flow" << nl << endl;
+        mr.selectFluid(runTime, names[f]);
+        runTime.setTime(startTime, startIndex);
+        flows.set(f, new fluidFlowResult(finalTime));
+        solveRegion(args, runTime, meshes[f], mr, &flows[f]);
+        maxIter = max(maxIter, flows[f].iterations);
+        Info<< "fluid region " << names[f] << ": flow "
+            << (flows[f].converged ? "converged" : "NOT converged") << " in "
+            << flows[f].iterations << " iterations" << nl << endl;
+    }
+
+    Info<< "======== temperature of all regions" << nl << endl;
+    runTime.setTime(finalTime, startIndex + maxIter);
+    UPtrList<const surfaceScalarField> phis(nF);
+    UPtrList<const volScalarField> alphaEffs(nF);
+    forAll(names, f)
+    {
+        flows[f].phi->checkIn();
+        phis.set(f, &flows[f].phi());
+        alphaEffs.set(f, &flows[f].alphaEff());
+    }
+
+    scalar target = 1e-8;
+    if (energyDict.found("residualControl"))
+    {
+        target = energyDict.subDict("residualControl").lookupOrDefault<scalar>("T", target);
+    }
+    const label nEnergy = energyDict.lookupOrDefault<label>("nEnergyIterations", 20);
+    label i = 0;
+    for (i = 1; i <= nEnergy; i++)
+    {
+        if (energy.solve(phis, alphaEffs) < target)
+        {
+            break;
+        }
+    }
+    Info<< nl << "temperature of all regions: "
+        << (i <= nEnergy ? "converged" : "NOT converged") << " in "
+        << min(i, nEnergy) << " solve(s) (initial residual target " << target
+        << ")" << endl;
+    energy.reportInterfaceHeat(alphaEffs);
+    energy.cyclicCheck();
+    runTime.writeNow();
+}
+
+} // End anonymous namespace
+
+
+int main(int argc, char *argv[])
+{
+    #include "addRegionOption.H"
+    #include "setRootCase.H"
+    #include "createTime.H"
+
+    // A case laid out for foamMultiRun runs unchanged (multiRegionCase.H)
+    multiRegionCase mr;
+    if (!args.optionFound("region") && mr.read(runTime))
+    {
+        solveMultiRegion(args, runTime, mr);
+        Info<< "End\n" << endl;
+        return 0;
+    }
+
+    // The mesh of -region <name> (the fluid region of a conjugate case), else
+    // the default region, as coupledSimpleFoam
+    #include "setRegionName.H"
+    Foam::fvMesh mesh
+    (
+        Foam::IOobject(regionName, runTime.name(), runTime, Foam::IOobject::MUST_READ)
+    );
+    solveRegion(args, runTime, mesh, mr, nullptr);
     Info<< "End\n" << endl;
     return 0;
 }

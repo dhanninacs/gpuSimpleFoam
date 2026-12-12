@@ -1110,6 +1110,42 @@ __global__ void kLimitDrag
     }
 }
 
+//- Pseudo-time damping, reference speed: max |U| over cells and boundary
+//  faces, as the bits of a non-negative double in *acc
+__global__ void kPseudoUref(const DMesh m, const double* U, const double* Ub, double* acc)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= m.nC + m.nB) return;
+    const double* u = i < m.nC ? U + 3*i : Ub + 3*(i - m.nC);
+    const double mag = sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]);
+    atomicMax(reinterpret_cast<unsigned long long*>(acc),
+        static_cast<unsigned long long>(__double_as_longlong(mag)));
+}
+
+//- Pseudo-time damping (coupledSimpleFoam's pseudoTransient): V/dtau on the
+//  diagonal of each momentum component and V/dtau U_old on its right-hand
+//  side; D, DA and rAU (hence the Rhie-Chow Df) are left alone
+__global__ void kPseudoTime
+(
+    const DMesh m, const double co, const double urefFixed, const double* acc,
+    const double* U, double* Dk, double* B
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double uref =
+        urefFixed > 0 ? urefFixed : fmax(__longlong_as_double(*reinterpret_cast<const long long*>(acc)), 1e-15);
+    const double* u = U + 3*c;
+    const double V = m.V[c];
+    const double umag = fmax(sqrt(u[0]*u[0] + u[1]*u[1] + u[2]*u[2]), 0.05*uref);
+    const double add = V*umag/(co*cbrt(V));
+    for (int j = 0; j < 3; j++)
+    {
+        Dk[3*c+j] += add;
+        B[3*c+j] += add*u[j];
+    }
+}
+
 __global__ void kLimitMagCells
 (
     const int n, const int* lim, const double maxU, double* U
@@ -3835,6 +3871,19 @@ int gsCoupledAssemble(gsSolver sp, gsCoupledReport* rep)
             rep->limActive = int(h[0]);
             rep->limMaxRatio = h[1];
             rep->limMaxDrag = h[2];
+        }
+        if (c.ctl.pseudoCo > 0)
+        {
+            // slot 18 of the reduction scratch: Uref (as bits)
+            if (c.ctl.pseudoUref <= 0)
+            {
+                GS_CUDA(cudaMemsetAsync(c.acc + 18, 0, sizeof(double)));
+                kPseudoUref<<<blocks(m.nC + m.nB), TPB>>>(m, s.U, s.Ub, c.acc + 18);
+            }
+            kPseudoTime<<<blocks(m.nC), TPB>>>
+            (
+                m, c.ctl.pseudoCo, c.ctl.pseudoUref, c.acc + 18, s.U, s.u.Dk, s.u.B
+            );
         }
         // the lagged pressure gradient
         kGradSca<<<blocks(m.nC), TPB>>>(m, s.p, s.pb, s.gp);
