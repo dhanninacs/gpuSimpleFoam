@@ -57,8 +57,13 @@ enum gsBc
                                 (rough wall, z0 per face) */
     GS_SPALDING_WALL_FUNCTION = 6, /* nut: nutUSpaldingWallFunction (Spalding's
                                       law of the wall, all y+) */
-    GS_ROUGH_WALL_FUNCTION = 7 /* nut: nutkRoughWallFunction (sand-grain
+    GS_ROUGH_WALL_FUNCTION = 7, /* nut: nutkRoughWallFunction (sand-grain
                                   roughness Ks and constant Cs per face) */
+    GS_KLOWRE = 8,          /* k: kLowReWallFunction (a fixed value set
+                               from the wall cell's yPlus) */
+    GS_LOWRE_WALL_FUNCTION = 9 /* nut: nutLowReWallFunction (0 at the wall;
+                                  its constants still serve omega's wall
+                                  function) */
 };
 
 /* Convection scheme of div(phi,U) */
@@ -126,6 +131,10 @@ typedef struct
                                      (nutkRoughWallFunction faces) */
     const int* wallCell;          /* nCells: 1 where epsilon is set by the
                                      wall function */
+    const double* yCell;          /* kOmegaSST: wall distance per cell
+                                     (NULL otherwise) */
+    const double* yBound;         /* kOmegaSST: wall distance per boundary
+                                     face (NULL otherwise) */
 } gsMesh;
 
 typedef struct
@@ -172,6 +181,12 @@ typedef struct
     double boundCmu;              /* boundEpsilon's Cmu (0.09 for realizableKE) */
     double kMin, nutMaxCoeff;
     double wfCmu, wfKappa, wfE, wfYPlusLam;   /* nutkWallFunction */
+    /* kOmegaSST (sst 1): the second turbulence field is omega */
+    int sst, F3;
+    double alphaK1, alphaK2, alphaOmega1, alphaOmega2, gamma1, gamma2;
+    double beta1, beta2, betaStar, a1, b1, c1;
+    double omegaWallBeta1;        /* omegaWallFunction beta1 */
+    double kLowReCeps2;           /* kLowReWallFunction Ceps2 */
     double ablCmu, ablKappa;                  /* ABL wall function (from
                                                  atmosphericBoundaryLayer) */
     double gradKLimit, gradEpsLimit;          /* cellLimited k; 0: none */

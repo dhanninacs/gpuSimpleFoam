@@ -29,10 +29,11 @@ Application
 
 Description
     Steady `foamRun -solver incompressibleFluid` (SIMPLE, laminar or RAS
-    kEpsilon) with the whole outer iteration on one NVIDIA GPU: momentum
-    assembly, relaxation and solve, H/A, the Rhie-Chow flux, the pressure
-    equation (NVIDIA AmgX), the flux and velocity corrections, the k and
-    epsilon equations with their wall functions, and the residuals.  The
+    kEpsilon, realizableKE or kOmegaSST) with the whole outer iteration on
+    one NVIDIA GPU: momentum assembly, relaxation and solve, H/A, the
+    Rhie-Chow flux, the pressure equation (NVIDIA AmgX), the flux and
+    velocity corrections, the k and epsilon (or omega) equations with their
+    wall functions, and the residuals.  The
     host reads the case, builds OpenFOAM's own momentum transport model for
     the initial nut, wall distances and wall-function constants, checks that
     every scheme, boundary condition and model is one the GPU path
@@ -68,6 +69,8 @@ Description
 #include "findRefCell.H"
 #include "fixedGradientFvPatchFields.H"
 #include "cyclicFvPatch.H"
+#include "wallDist.H"
+#include "wallFvPatch.H"
 #include "PtrList.H"
 #include <algorithm>
 #include <functional>
@@ -135,6 +138,98 @@ string solverText(const dictionary& d)
     return s;
 }
 
+//- coupledSimpleFoam's verification prints, the same lines so its tutorials'
+//  checks read the GPU's runs too.  The face fluxes on the two sides of each
+//  cyclic pair must be equal and opposite.
+void cyclicFluxCheck(const fvMesh& mesh, const surfaceScalarField& phi)
+{
+    forAll(mesh.boundary(), patchi)
+    {
+        const fvPatch& fvp = mesh.boundary()[patchi];
+        if (!isA<cyclicFvPatch>(fvp) || fvp.size() == 0) continue;
+        const cyclicFvPatch& cyc = refCast<const cyclicFvPatch>(fvp);
+        if (!cyc.owner()) continue;
+        const scalarField& a = phi.boundaryField()[patchi];
+        const scalarField& b = phi.boundaryField()[cyc.nbrPatchIndex()];
+        scalar maxMismatch = 0, maxFlux = 0, net = 0;
+        forAll(a, i)
+        {
+            maxMismatch = max(maxMismatch, mag(a[i] + b[i]));
+            maxFlux = max(maxFlux, mag(a[i]));
+            net += a[i];
+        }
+        Info<< "cyclic flux check: " << fvp.name() << " <-> "
+            << mesh.boundary()[cyc.nbrPatchIndex()].name()
+            << ": net flux " << net << ", max |phi + phi_nbr| = " << maxMismatch
+            << " (max |phi| " << maxFlux << ")" << endl;
+    }
+}
+
+//- T on the two sides of each cyclic pair (conjugateEnergy::cyclicCheck)
+void cyclicTCheck(const fvMesh& mesh, const volScalarField& T, const word& region)
+{
+    forAll(mesh.boundary(), pi)
+    {
+        const fvPatch& p = mesh.boundary()[pi];
+        if (p.size() == 0 || !isA<cyclicFvPatch>(p)) continue;
+        const cyclicFvPatch& c = refCast<const cyclicFvPatch>(p);
+        if (c.nbrPatchIndex() < pi) continue;
+        const scalarField& a = T.boundaryField()[pi];
+        const scalarField& b = T.boundaryField()[c.nbrPatchIndex()];
+        scalar dmax = 0;
+        forAll(a, i) dmax = max(dmax, mag(a[i] - b[i]));
+        Info<< "conjugate cyclic check: " << region << ' ' << p.name()
+            << " <-> " << mesh.boundary()[c.nbrPatchIndex()].name()
+            << ": max |T - T_nbr| = " << dmax << endl;
+    }
+}
+
+//- The discrete energy balance of a fluid (coupledSimpleFoam's "coupled
+//  energy check"): convective outflow against diffusive influx over the
+//  boundary, with the boundary conditions' own coefficients
+void energyCheck
+(
+    const fvMesh& mesh, const volScalarField& T,
+    const volScalarField& alphaEff, const surfaceScalarField& phi
+)
+{
+    scalar hOut = 0, qBoundary = 0, qWall = 0;
+    forAll(mesh.boundary(), patchi)
+    {
+        const fvPatch& fvp = mesh.boundary()[patchi];
+        if (fvp.size() == 0 || fvp.coupled()) continue;
+        const fvPatchScalarField& pT = T.boundaryField()[patchi];
+        const scalarField& pAlpha = alphaEff.boundaryField()[patchi];
+        const scalarField& pMagSf = mesh.magSf().boundaryField()[patchi];
+        const fvsPatchScalarField& pphi = phi.boundaryField()[patchi];
+        const labelUList& fc = fvp.faceCells();
+        const tmp<scalarField> tgIC(pT.gradientInternalCoeffs());
+        const tmp<scalarField> tgBC(pT.gradientBoundaryCoeffs());
+        const bool isWall = isA<wallFvPatch>(fvp);
+        forAll(fc, i)
+        {
+            const scalar q = pAlpha[i]*pMagSf[i]*(tgIC()[i]*T[fc[i]] + tgBC()[i]);
+            hOut += pphi[i]*pT[i];
+            qBoundary += q;
+            if (isWall) qWall += q;
+        }
+    }
+    const scalar qScale = max(max(mag(hOut), mag(qBoundary)), vSmall);
+    Info<< "coupled energy check: wall heat flux = " << qWall
+        << ", enthalpy outflow = " << hOut
+        << ", boundary diffusion = " << qBoundary
+        << ", imbalance = " << 100.0*(hOut - qBoundary)/qScale << " %" << endl;
+}
+
+//- A patch field's entries as it writes them (beta1, blended, Ceps2, ...)
+dictionary patchFieldDict(const fvPatchScalarField& pf)
+{
+    OStringStream os;
+    pf.write(os);
+    IStringStream is(os.str());
+    return dictionary(is);
+}
+
 //- Boundary code of k, epsilon or nut
 int turbCode(const word& type, const word& field, const word& patch)
 {
@@ -175,6 +270,21 @@ int turbCode(const word& type, const word& field, const word& patch)
     if (field == "nut" && type == "nutUSpaldingWallFunction")
     {
         return GS_SPALDING_WALL_FUNCTION;
+    }
+    // kOmegaSST: kLowReWallFunction (k set from yPlus at the wall),
+    // omegaWallFunction (omega and G in the wall cells, as
+    // epsilonWallFunction) and nutLowReWallFunction (nut 0 at the wall)
+    if (field == "k" && type == "kLowReWallFunction")
+    {
+        return GS_KLOWRE;
+    }
+    if (field == "nut" && type == "nutLowReWallFunction")
+    {
+        return GS_LOWRE_WALL_FUNCTION;
+    }
+    if (field == "omega" && type == "omegaWallFunction")
+    {
+        return GS_WALL_FUNCTION;
     }
     if
     (
@@ -478,12 +588,15 @@ void solveRegion
         if (ctl.turbulence && mt0.found("RAS"))
         {
             const word model(mt0.subDict("RAS").lookup("model"));
-            if (model != "kEpsilon" && model != "realizableKE")
+            if (model != "kEpsilon" && model != "realizableKE" && model != "kOmegaSST")
             {
-                refuse("the RAS model " + model + " (kEpsilon or realizableKE)");
+                refuse("the RAS model " + model + " (kEpsilon, realizableKE or kOmegaSST)");
             }
+            ctl.sst = model == "kOmegaSST" ? 1 : 0;
         }
     }
+    // the second turbulence field: epsilon, or omega for kOmegaSST
+    const word eName(ctl.sst ? "omega" : "epsilon");
     {
         const dictionary& d = schemes.subDict("divSchemes");
         string s = entryText(d, "div(phi,U)");
@@ -513,7 +626,7 @@ void solveRegion
             const dictionary& gd = schemes.subDict("gradSchemes");
             double llK = -1;
             int turbConv = -1;
-            for (const word& f : {word("k"), word("epsilon")})
+            for (const word& f : {word("k"), eName})
             {
                 const string sc = entryText(d, "div(phi," + f + ")");
                 int conv;
@@ -538,7 +651,7 @@ void solveRegion
                 }
                 if (turbConv >= 0 && conv != turbConv)
                 {
-                    refuse("different convection schemes for div(phi,k) and div(phi,epsilon)");
+                    refuse("different convection schemes for div(phi,k) and div(phi," + eName + ")");
                 }
                 turbConv = conv;
 
@@ -565,10 +678,10 @@ void solveRegion
             if
             (
                 entryText(ld, "laplacian(DkEff,k)") != lu
-             || entryText(ld, "laplacian(DepsilonEff,epsilon)") != lu
+             || entryText(ld, "laplacian(D" + eName + "Eff," + eName + ")") != lu
             )
             {
-                refuse("Laplacian schemes for k or epsilon that differ from U's");
+                refuse("Laplacian schemes for k or " + eName + " that differ from U's");
             }
         }
 
@@ -655,16 +768,36 @@ void solveRegion
         {
             const dictionary& ras = mt.subDict("RAS");
             const word model(ras.lookup("model"));
-            if (model != "kEpsilon" && model != "realizableKE")
+            if (model != "kEpsilon" && model != "realizableKE" && model != "kOmegaSST")
             {
-                refuse("the RAS model " + model + " (kEpsilon or realizableKE)");
+                refuse("the RAS model " + model + " (kEpsilon, realizableKE or kOmegaSST)");
             }
             if (!ras.lookupOrDefault<Switch>("turbulence", true))
             {
                 refuse("RAS turbulence off");
             }
             ctl.turbulence = 1;
-            if (model == "kEpsilon")
+            if (model == "kOmegaSST")
+            {
+                const dictionary& kc = ras.optionalSubDict("kOmegaSSTCoeffs");
+                ctl.sst = 1;
+                ctl.realizable = 0;
+                ctl.alphaK1 = kc.lookupOrDefault<scalar>("alphaK1", 0.85);
+                ctl.alphaK2 = kc.lookupOrDefault<scalar>("alphaK2", 1.0);
+                ctl.alphaOmega1 = kc.lookupOrDefault<scalar>("alphaOmega1", 0.5);
+                ctl.alphaOmega2 = kc.lookupOrDefault<scalar>("alphaOmega2", 0.856);
+                ctl.gamma1 = kc.lookupOrDefault<scalar>("gamma1", 5.0/9.0);
+                ctl.gamma2 = kc.lookupOrDefault<scalar>("gamma2", 0.44);
+                ctl.beta1 = kc.lookupOrDefault<scalar>("beta1", 0.075);
+                ctl.beta2 = kc.lookupOrDefault<scalar>("beta2", 0.0828);
+                ctl.betaStar = kc.lookupOrDefault<scalar>("betaStar", 0.09);
+                ctl.a1 = kc.lookupOrDefault<scalar>("a1", 0.31);
+                ctl.b1 = kc.lookupOrDefault<scalar>("b1", 1.0);
+                ctl.c1 = kc.lookupOrDefault<scalar>("c1", 10.0);
+                ctl.F3 = kc.lookupOrDefault<Switch>("F3", false) ? 1 : 0;
+                ctl.Cmu = ctl.betaStar;   // yPlus/BC fallback only
+            }
+            else if (model == "kEpsilon")
             {
                 const dictionary& kc = ras.optionalSubDict("kEpsilonCoeffs");
                 ctl.realizable = 0;
@@ -687,12 +820,13 @@ void solveRegion
                 ctl.boundCmu = 0.09;
             }
             if (!ctl.realizable) ctl.boundCmu = ctl.Cmu;
+            if (ctl.sst) ctl.boundCmu = 0;
             ctl.kMin = ras.lookupOrDefault<scalar>("kMin", small);
             ctl.nutMaxCoeff = ras.lookupOrDefault<scalar>("nutMaxCoeff", 1e5);
         }
         else if (type != "laminar")
         {
-            refuse("simulationType " + type + " (laminar or RAS kEpsilon)");
+            refuse("simulationType " + type + " (laminar or RAS kEpsilon, realizableKE, kOmegaSST)");
         }
         if (mt.found("laminar"))
         {
@@ -964,7 +1098,7 @@ void solveRegion
         resU = rc.lookupOrDefault<scalar>("U", resU);
         resP = rc.lookupOrDefault<scalar>("p", resP);
         resK = rc.lookupOrDefault<scalar>("k", -1);
-        resEps = rc.lookupOrDefault<scalar>("epsilon", -1);
+        resEps = rc.lookupOrDefault<scalar>(eName, -1);
         if (solveEnergy) resT = rc.lookupOrDefault<scalar>("T", -1);
         forAllConstIter(dictionary, rc, iter)
         {
@@ -972,7 +1106,7 @@ void solveRegion
             bool solved = kw.match("U") || kw.match("p");
             if (ctl.turbulence)
             {
-                solved = solved || kw.match("k") || kw.match("epsilon");
+                solved = solved || kw.match("k") || kw.match(eName);
             }
             if (solveEnergy)
             {
@@ -985,7 +1119,7 @@ void solveRegion
                     "ignored",
                     word(coupledMode ? "COUPLED" : "SIMPLE") + ".residualControl." + kw
                   + ": names no field gpuSimpleFoam solves (U, p"
-                  + (ctl.turbulence ? ", k, epsilon" : "")
+                  + (ctl.turbulence ? string(", k, " + eName) : string())
                   + (solveEnergy ? ", T)" : ")")
                 );
             }
@@ -1015,7 +1149,7 @@ void solveRegion
             ctl.kTolerance = sk.lookupOrDefault<scalar>("tolerance", 1e-6);
             ctl.kRelTol = sk.lookupOrDefault<scalar>("relTol", 0);
             ctl.kMaxIter = sk.lookupOrDefault<label>("maxIter", 1000);
-            const dictionary& se = mesh.solution().solverDict("epsilon");
+            const dictionary& se = mesh.solution().solverDict(eName);
             ctl.epsTolerance = se.lookupOrDefault<scalar>("tolerance", 1e-6);
             ctl.epsRelTol = se.lookupOrDefault<scalar>("relTol", 0);
             ctl.epsMaxIter = se.lookupOrDefault<label>("maxIter", 1000);
@@ -1023,8 +1157,8 @@ void solveRegion
                 mesh.solution().relaxEquation("k")
               ? mesh.solution().equationRelaxationFactor("k") : 0;
             ctl.alphaEps =
-                mesh.solution().relaxEquation("epsilon")
-              ? mesh.solution().equationRelaxationFactor("epsilon") : 0;
+                mesh.solution().relaxEquation(eName)
+              ? mesh.solution().equationRelaxationFactor(eName) : 0;
         }
     }
     string pConfig;
@@ -1064,7 +1198,7 @@ void solveRegion
         if (ctl.turbulence)
         {
             fields.append("k");
-            fields.append("epsilon");
+            fields.append(eName);
         }
         for (const word& f : fields)
         {
@@ -1395,7 +1529,7 @@ void solveRegion
     autoPtr<Foam::viscosity> multiRegionViscosity;
     autoPtr<incompressible::momentumTransportModel> turbulence;
     std::vector<int> bKType, bEpsType, bNutType, wallCell;
-    std::vector<double> bKRef, bEpsRef, bY, bZ0, bCs;
+    std::vector<double> bKRef, bEpsRef, bY, bZ0, bCs, yCell, yBound;
     if (ctl.turbulence)
     {
         if (mr.thermoFluid)
@@ -1409,9 +1543,26 @@ void solveRegion
             turbulence = incompressible::momentumTransportModel::New(U, phi, viscosity());
         }
         turbulence->validate();
+        if (ctl.sst)
+        {
+            // kOmegaSST's blending functions use the cell-centre wall
+            // distance (the model's own wallDist)
+            const volScalarField& yw = wallDist::New(mesh).y();
+            yCell.assign(yw.primitiveField().begin(), yw.primitiveField().end());
+            // and on the boundary faces, for the face values of F1 and F23
+            // (the nut of a calculated inlet)
+            yBound.assign(nB, 0);
+            forAll(mesh.boundary(), pi)
+            {
+                const fvPatch& fp = mesh.boundary()[pi];
+                if (fp.start() < nF || fp.size() == 0) continue;
+                const scalarField& yp = yw.boundaryField()[pi];
+                forAll(fp, i) yBound[fp.start() - nF + i] = yp[i];
+            }
+        }
         // inlet k and epsilon computed from the inlet velocity
         // (turbulentKineticEnergy, turbulentEpsilon): evaluate them
-        for (const char* fName : {"k", "epsilon"})
+        for (const word& fName : {word("k"), eName})
         {
             volScalarField& fld = mesh.lookupObjectRef<volScalarField>(fName);
             forAll(fld.boundaryField(), pi)
@@ -1525,26 +1676,56 @@ void solveRegion
         if (ctl.turbulence)
         {
             const volScalarField& k = mesh.lookupObject<volScalarField>("k");
-            const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
+            const volScalarField& eps = mesh.lookupObject<volScalarField>(eName);
             const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
             const int kt = turbCode(k.boundaryField()[patchi].type(), "k", fvp.name());
-            const int et = turbCode(eps.boundaryField()[patchi].type(), "epsilon", fvp.name());
+            const int et = turbCode(eps.boundaryField()[patchi].type(), eName, fvp.name());
             const int nt = turbCode(nut.boundaryField()[patchi].type(), "nut", fvp.name());
             bcLine +=
                 ", k " + std::string(k.boundaryField()[patchi].type())
-              + ", epsilon " + std::string(eps.boundaryField()[patchi].type())
+              + ", " + eName + " " + std::string(eps.boundaryField()[patchi].type())
               + ", nut " + std::string(nut.boundaryField()[patchi].type());
             Info<< bcLine.c_str() << endl;
-            const bool kWall = kt == GS_WALL_FUNCTION;
+            const bool kWall = kt == GS_WALL_FUNCTION || kt == GS_KLOWRE;
             const bool eWall = et == GS_WALL_FUNCTION;
             const bool nWall =
                 nt == GS_WALL_FUNCTION
              || nt == GS_ABL_WALL_FUNCTION
              || nt == GS_SPALDING_WALL_FUNCTION
-             || nt == GS_ROUGH_WALL_FUNCTION;
+             || nt == GS_ROUGH_WALL_FUNCTION
+             || nt == GS_LOWRE_WALL_FUNCTION;
             if (kWall != eWall || eWall != nWall)
             {
-                refuse("patch " + fvp.name() + " without the matching k, epsilon and nut wall functions together");
+                refuse("patch " + fvp.name() + " without the matching k, " + eName + " and nut wall functions together");
+            }
+            if ((kt == GS_KLOWRE || nt == GS_LOWRE_WALL_FUNCTION) && !ctl.sst)
+            {
+                refuse("kLowReWallFunction or nutLowReWallFunction without kOmegaSST");
+            }
+            if (ctl.sst && et == GS_WALL_FUNCTION)
+            {
+                // omegaWallFunction's options: one beta1 for all patches, not blended
+                const dictionary od(patchFieldDict(eps.boundaryField()[patchi]));
+                if (od.lookupOrDefault<Switch>("blended", false))
+                {
+                    refuse("omegaWallFunction blended (patch " + fvp.name() + ")");
+                }
+                const scalar b1w = od.lookupOrDefault<scalar>("beta1", 0.075);
+                if (ctl.omegaWallBeta1 > 0 && b1w != ctl.omegaWallBeta1)
+                {
+                    refuse("different omegaWallFunction beta1 on different patches");
+                }
+                ctl.omegaWallBeta1 = b1w;
+            }
+            if (kt == GS_KLOWRE)
+            {
+                const dictionary kd(patchFieldDict(k.boundaryField()[patchi]));
+                const scalar ce = kd.lookupOrDefault<scalar>("Ceps2", 1.9);
+                if (ctl.kLowReCeps2 > 0 && ce != ctl.kLowReCeps2)
+                {
+                    refuse("different kLowReWallFunction Ceps2 on different patches");
+                }
+                ctl.kLowReCeps2 = ce;
             }
             scalarField kRef(k.boundaryField()[patchi]);
             scalarField eRef(eps.boundaryField()[patchi]);
@@ -1561,6 +1742,7 @@ void solveRegion
                 nt == GS_WALL_FUNCTION
              || nt == GS_SPALDING_WALL_FUNCTION
              || nt == GS_ROUGH_WALL_FUNCTION
+             || nt == GS_LOWRE_WALL_FUNCTION
             )
             {
                 const nutWallFunctionFvPatchScalarField& nw =
@@ -1674,6 +1856,8 @@ void solveRegion
     gm.bZ0 = ctl.turbulence ? bZ0.data() : nullptr;
     gm.bCs = ctl.turbulence ? bCs.data() : nullptr;
     gm.wallCell = ctl.turbulence ? wallCell.data() : nullptr;
+    gm.yCell = ctl.sst ? yCell.data() : nullptr;
+    gm.yBound = ctl.sst ? yBound.data() : nullptr;
 
     Info<< "gpuSimpleFoam: " << nC << " cells, nu " << ctl.nu
         << ", convection " << (ctl.bounded ? "bounded " : "")
@@ -1761,7 +1945,7 @@ void solveRegion
                 FatalErrorInFunction << gsLastError() << exit(FatalError);
             }
             volScalarField& k = mesh.lookupObjectRef<volScalarField>("k");
-            volScalarField& eps = mesh.lookupObjectRef<volScalarField>("epsilon");
+            volScalarField& eps = mesh.lookupObjectRef<volScalarField>(eName);
             volScalarField& nut = mesh.lookupObjectRef<volScalarField>("nut");
             forAll(k, c)
             {
@@ -1793,7 +1977,7 @@ void solveRegion
             forAll(eps.boundaryField(), patchi)
             {
                 fvPatchScalarField& pf = eps.boundaryFieldRef()[patchi];
-                if (pf.type() == "epsilonWallFunction")
+                if (pf.type() == "epsilonWallFunction" || pf.type() == "omegaWallFunction")
                 {
                     pf == pf.patchInternalField();
                 }
@@ -1813,7 +1997,7 @@ void solveRegion
     if (ctl.turbulence)
     {
         const volScalarField& k = mesh.lookupObject<volScalarField>("k");
-        const volScalarField& eps = mesh.lookupObject<volScalarField>("epsilon");
+        const volScalarField& eps = mesh.lookupObject<volScalarField>(eName);
         const volScalarField& nut = mesh.lookupObject<volScalarField>("nut");
         hk.assign(k.primitiveField().begin(), k.primitiveField().end());
         heps.assign(eps.primitiveField().begin(), eps.primitiveField().end());
@@ -2368,6 +2552,9 @@ void solveRegion
         // k and epsilon residuals of the previous iteration (-1: not yet)
         scalar kPrev = -1, epsPrev = -1, TPrev = -1;
 
+        // as coupledSimpleFoam and foamRun do: started before the first
+        // step, the function objects name their output after the start time
+        runTime.functionObjects().start();
         while (iter < nOuterIterations)
         {
             iter++;
@@ -2505,7 +2692,7 @@ void solveRegion
                     mesh,
                     SolverPerformance<scalar>
                     (
-                        "GPUJacobi", "epsilon", trep.epsInitial, trep.epsFinal, trep.epsIters
+                        "GPUJacobi", eName, trep.epsInitial, trep.epsFinal, trep.epsIters
                     )
                 );
                 Residuals<scalar>::append
@@ -2513,7 +2700,7 @@ void solveRegion
                     mesh,
                     SolverPerformance<scalar>("GPUJacobi", "k", trep.kInitial, trep.kFinal, trep.kIters)
                 );
-                Info<< "GPUJacobi:  Solving for epsilon, Initial residual = " << trep.epsInitial
+                Info<< "GPUJacobi:  Solving for " << eName << ", Initial residual = " << trep.epsInitial
                     << ", Final residual = " << trep.epsFinal
                     << ", No Iterations " << trep.epsIters << endl;
                 Info<< "GPUJacobi:  Solving for k, Initial residual = " << trep.kInitial
@@ -2601,6 +2788,15 @@ void solveRegion
                 }
             }
         }
+        if (!flowOnly)
+        {
+            cyclicFluxCheck(mesh, phi);
+            if (TPtr.valid())
+            {
+                cyclicTCheck(mesh, TPtr(), mesh.name());
+                forAll(Ts, si) cyclicTCheck(solids[si], Ts[si], solids[si].name());
+            }
+        }
         if (flowOnly)
         {
             // this fluid's flow at the common final time, and what the
@@ -2649,6 +2845,7 @@ void solveRegion
     bool converged = false;
     const auto tStart = std::chrono::steady_clock::now();
 
+    runTime.functionObjects().start();
     while (runTime.run())
     {
         runTime++;
@@ -2686,7 +2883,7 @@ void solveRegion
                 mesh,
                 SolverPerformance<scalar>
                 (
-                    "GPUJacobi", "epsilon", rep.epsInitial, rep.epsFinal, rep.epsIters
+                    "GPUJacobi", word(ctl.sst ? "omega" : "epsilon"), rep.epsInitial, rep.epsFinal, rep.epsIters
                 )
             );
             Residuals<scalar>::append
@@ -2708,7 +2905,7 @@ void solveRegion
             << ", No Iterations " << rep.pIters << endl;
         if (ctl.turbulence)
         {
-            Info<< "GPUJacobi:  Solving for epsilon, Initial residual = " << rep.epsInitial
+            Info<< "GPUJacobi:  Solving for " << word(ctl.sst ? "omega" : "epsilon") << ", Initial residual = " << rep.epsInitial
                 << ", Final residual = " << rep.epsFinal
                 << ", No Iterations " << rep.epsIters << endl;
             Info<< "GPUJacobi:  Solving for k, Initial residual = " << rep.kInitial
@@ -2818,6 +3015,11 @@ void solveMultiRegion(argList& args, Time& runTime, multiRegionCase& mr)
         );
         mr.selectFluid(runTime, names[f]);
         rhoCps[f] = mr.thermoFluid ? mr.rho*mr.Cp : 1.0;
+        if (mr.thermoFluid)
+        {
+            Info<< "COUPLED entries from the foamMultiRun case: rhoCp " << rhoCps[f]
+                << "; Pr " << mr.Pr << ";" << nl << endl;
+        }
     }
 
     // The temperature system first: it reads the solid regions, which the
@@ -2890,6 +3092,10 @@ void solveMultiRegion(argList& args, Time& runTime, multiRegionCase& mr)
         << min(i, nEnergy) << " solve(s) (initial residual target " << target
         << ")" << endl;
     energy.reportInterfaceHeat(alphaEffs);
+    forAll(names, f)
+    {
+        energyCheck(meshes[f], Ts[f], alphaEffs[f], phis[f]);
+    }
     energy.cyclicCheck();
     runTime.writeNow();
 }

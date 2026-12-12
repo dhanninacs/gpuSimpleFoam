@@ -8,7 +8,7 @@ with the whole outer iteration on one NVIDIA GPU.
   - H/A and the Rhie-Chow flux;
   - the pressure equation, solved with [NVIDIA AmgX](https://github.com/NVIDIA/AMGX);
   - the flux and velocity corrections;
-  - the k and epsilon equations, with wall functions;
+  - the k and epsilon (or, for kOmegaSST, omega) equations, with wall functions;
   - the residuals.
 - **On the host:**
   - reads the case;
@@ -30,7 +30,7 @@ cases.
 | Solver | steady (`ddt steadyState`), incompressible, SIMPLE: `foamRun -solver incompressibleFluid`; or coupled p-U with a `COUPLED` dictionary ([below](#coupled-p-u-on-the-gpu-experimental)); or a `foamMultiRun` conjugate case, unchanged ([below](#foammultirun-cases-unchanged)) |
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
 | Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
-| Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
+| Turbulence | `laminar` (`Stokes`); RAS `kEpsilon`, `realizableKE` or `kOmegaSST` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs` / `kOmegaSSTCoeffs`, `F3` included; `kMin`, `nutMaxCoeff`) |
 | Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases), translational `cyclic` (in the fluid); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not rotational `cyclic`, `wedge`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
@@ -49,11 +49,12 @@ cases.
 | --- | --- |
 | `U` | `fixedValue`, `noSlip`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerVelocity`; `flowRateInletVelocity` (its value, as a fixed value) and `pressureInletOutletVelocity` (as `inletOutlet` with zero inflow velocity, with a notice) |
 | `p` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`; in a `foamMultiRun` fluid, `p_rgh` in its place: fixed-value patches stay fixed, every other (`fixedFluxPressure`) becomes zero-gradient |
-| `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction` |
+| `k` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentKineticEnergy`, `turbulentKineticEnergy` (its value from the start velocity), `kqRWallFunction`, `kLowReWallFunction` (kOmegaSST) |
 | `epsilon` | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `atmosphericBoundaryLayerTurbulentEpsilon`, `turbulentEpsilon` (its value from the start velocity), `epsilonWallFunction` |
-| `nut` | `calculated`, `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`) |
+| `omega` (kOmegaSST) | `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `inletOutlet`, `omegaWallFunction` (not `blended`; one `beta1` for all patches) |
+| `nut` | `calculated`, `fixedValue`, `zeroGradient`, `slip`, `symmetry`, `symmetryPlane`, `nutkWallFunction`, `nutkRoughWallFunction`, `nutUSpaldingWallFunction`, `nutAtmosphericBoundaryLayerWallFunction` (`z0` from `atmosphericBoundaryLayerProperties`), `nutLowReWallFunction` (kOmegaSST) |
 
-A wall-function patch needs the k, epsilon and nut wall functions together, and every
+A wall-function patch needs the k, epsilon (or omega) and nut wall functions together, and every
 `nutkWallFunction`-type patch the same `Cmu`, `kappa` and `E`. `Gauss linear limited` applies the
 limiter to the internal-face non-orthogonal correction; boundary faces keep the corrected treatment.
 
@@ -315,8 +316,31 @@ RTX 4000 Ada (Linux); wall time includes start-up, about 0.5 s on the GPU.
 | functionObjects | 480 | 33 / 32 | U 4.7e-6, p 1.1e-5 | 0.3 s / 1.9 s |
 | heatedDuct (energy) | 8,000 | 16 / 11 | U 2.5e-6, p 2.3e-6, T 8.4e-7 | 1.0 s / 2.6 s |
 | foamMultiRunHeatedDuct (3 regions) | 124,800 | 15 / 15 | fields not compared (binary) | 21 s / 9 s |
-| stripChannelRAS | | | refused: kOmegaSST (kEpsilon or realizableKE only) | |
+| stripChannelRAS (kOmegaSST) | 10,920 | 146 / 147 | U 2.6e-6, p 7.1e-7, k 3.5e-4, omega 3.0e-5 | 11.3 s (4 threads) / 7.2 s |
 | cyclicConjugate (cyclic sides) | 1,600 | 11 / 11 | U 3.5e-10, p 3.8e-11, T 6.0e-9 (solid 4.9e-9) | 4.3 s / 1.5 s |
+
+**kOmegaSST.** OpenFOAM 14's `kOmegaSSTBase::correct()` on the GPU: the blending functions F1
+and F23 (and F3) from the wall distance, the cross-diffusion CDkOmega, the limited production,
+the blended coefficients and diffusivities, `omegaWallFunction` (G and omega set in the wall
+cells), `kLowReWallFunction` and `nutLowReWallFunction`. A `calculated` nut and the boundary
+diffusivities use the face values of F1, F23 and S2, from the face's k, omega and wall distance
+and the boundary value of the Gauss gradient, as OpenFOAM evaluates those expressions on a
+patch; the cell's values instead moved U by 1e-5 next to the inlet. stripChannelRAS in the SIMPLE
+mode (`COUPLED` removed), against `foamRun`, with every tolerance at 1e-14 and run to 3000
+iterations: U 2.7e-16, p 5e-12, k and omega identical as written, nut 1.2e-14. At the case's own
+tolerances `foamRun` stops after 195 iterations and gpuSimpleFoam after 222 (its k and omega are
+Jacobi sweeps, not Gauss-Seidel), 4.6 s and 4.0 s, the fields within U 4.1e-4 and p 4.6e-5.
+
+**Every tutorial's own checks.** With gpuSimpleFoam standing in for coupledSimpleFoam, all nine
+of coupledSimpleFoam's `Allrun` scripts now pass their checks (reference pressure drops and
+iteration counts, the 525 W heat balance, the function objects' files, the cyclic T check).
+Before, stripChannelRAS was refused and three others failed on output, not answers:
+
+- the function objects are started before the first iteration, as in `foamRun`, so their files
+  go under `postProcessing/<name>/0` rather than the first time they ran (`1`, or the last
+  iteration); the `residuals` file was missing altogether;
+- the `coupled energy check`, `cyclic flux check` and `conjugate cyclic check` lines and the
+  `rhoCp` that a `foamMultiRun` case supplies are printed as coupledSimpleFoam prints them.
 
 **Cyclic patches.** Each pair of matched faces of a translational `cyclic` patch pair becomes one
 more internal face on the GPU, joining the two cells with OpenFOAM's cyclic weights and
@@ -336,8 +360,8 @@ the fixed cost of each solve dominate. These changes made the table possible, or
 - **`div((nuEff*dev2(T(grad(U)))))` is no longer required.** OpenFOAM 14 interpolates that term
   linearly and never reads the entry, so a case without it ran under `foamRun` and was refused
   here. A scheme other than `Gauss linear` is reported as ignored.
-- **An unsupported RAS model is refused at start-up** with its name. A kOmegaSST case used to
-  stop later with an unhelpful parse error.
+- **An unsupported RAS model is refused at start-up** with its name, instead of a parse error
+  later on.
 - **The block AMG cycle is replayed as a CUDA graph**, one launch instead of dozens of small
   kernels per cycle, at about 10 us a launch on WSL2 and Windows. stripChannel went from
   3.1 s to 2.0 s with identical fields.
