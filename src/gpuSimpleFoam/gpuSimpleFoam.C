@@ -67,6 +67,7 @@ Description
 #include "Residuals.H"
 #include "findRefCell.H"
 #include "fixedGradientFvPatchFields.H"
+#include "cyclicFvPatch.H"
 #include "PtrList.H"
 #include <algorithm>
 #include <functional>
@@ -1278,8 +1279,36 @@ void solveRegion
     const label nF = mesh.nInternalFaces();
     const label nB = mesh.nFaces() - nF;
 
-    std::vector<int> owner(nF), neighbour(nF);
-    std::vector<double> Sf(3*nF), corr(3*nF), dO(3*nF), dN(3*nF);
+    // Cyclic patches: each pair of matched faces becomes one more internal
+    // face on the GPU, between the owner patch's cell and the neighbour
+    // patch's cell, with the owner side's area vector, OpenFOAM's cyclic
+    // weight and coefficients, and the neighbour cell seen from the owner
+    // side (dN = Cf_nbr - C_nbr: a translation moves both by the same
+    // vector).  Every kernel then treats it as the internal face it is.  The
+    // patches' own boundary slots stay as zero-flux zero-gradient
+    // placeholders, as for empty.  Rotational cyclics are refused.
+    struct cycPair { label patch, nbr; label start; };
+    std::vector<cycPair> cycs;
+    label nCyc = 0;
+    forAll(mesh.boundary(), patchi)
+    {
+        if (!isA<cyclicFvPatch>(mesh.boundary()[patchi])) continue;
+        const cyclicFvPatch& cp = refCast<const cyclicFvPatch>(mesh.boundary()[patchi]);
+        if (cp.transform().transforms())
+        {
+            refuse("the rotational cyclic patch " + cp.name() + " (translational cyclics only)");
+        }
+        if (cp.owner())
+        {
+            cycs.push_back({patchi, cp.nbrPatchIndex(), nF + nCyc});
+            nCyc += cp.size();
+        }
+    }
+    const label nFd = nF + nCyc;   // internal faces on the GPU
+
+    std::vector<int> owner(nFd), neighbour(nFd);
+    std::vector<double> Sf(3*nFd), corr(3*nFd), dO(3*nFd), dN(3*nFd);
+    std::vector<double> fWeights(nFd), fMagSf(nFd), fNonOrthDelta(nFd);
     const vectorField& C = mesh.C();
     const vectorField& Cf = mesh.Cf();
     const surfaceVectorField& corrVec = mesh.nonOrthCorrectionVectors();
@@ -1287,12 +1316,68 @@ void solveRegion
     {
         owner[f] = mesh.owner()[f];
         neighbour[f] = mesh.neighbour()[f];
+        fWeights[f] = mesh.weights()[f];
+        fMagSf[f] = mesh.magSf()[f];
+        fNonOrthDelta[f] = mesh.nonOrthDeltaCoeffs()[f];
         for (direction j = 0; j < 3; j++)
         {
             Sf[3*f+j] = mesh.Sf()[f][j];
             corr[3*f+j] = corrVec[f][j];
             dO[3*f+j] = Cf[f][j] - C[owner[f]][j];
             dN[3*f+j] = Cf[f][j] - C[neighbour[f]][j];
+        }
+    }
+    {
+        // a cyclic pair that joins a cell to itself, or two cells already
+        // joined by an internal face (one or two cells across the period),
+        // would need two matrix entries in one place
+        std::vector<std::vector<label>> nbrs(nC);
+        for (label f = 0; f < nF; f++)
+        {
+            nbrs[owner[f]].push_back(neighbour[f]);
+            nbrs[neighbour[f]].push_back(owner[f]);
+        }
+        for (const cycPair& cy : cycs)
+        {
+            const fvPatch& pa = mesh.boundary()[cy.patch];
+            const fvPatch& pb = mesh.boundary()[cy.nbr];
+            const labelUList& ca = pa.faceCells();
+            const labelUList& cb = pb.faceCells();
+            const vectorField paCf(pa.Cf()), pbCf(pb.Cf()), paSf(pa.Sf());
+            const scalarField paW(pa.weights()), paMagSf(pa.magSf());
+            const scalarField& paND = mesh.nonOrthDeltaCoeffs().boundaryField()[cy.patch];
+            const vectorField& paCorr = corrVec.boundaryField()[cy.patch];
+            forAll(pa, i)
+            {
+                const label f = cy.start + i;
+                const label a = ca[i], b = cb[i];
+                if
+                (
+                    a == b
+                 || std::find(nbrs[a].begin(), nbrs[a].end(), b) != nbrs[a].end()
+                )
+                {
+                    refuse
+                    (
+                        "the cyclic patch " + pa.name()
+                      + " across fewer than three cells (cells joined twice)"
+                    );
+                }
+                nbrs[a].push_back(b);
+                nbrs[b].push_back(a);
+                owner[f] = a;
+                neighbour[f] = b;
+                fWeights[f] = paW[i];
+                fMagSf[f] = paMagSf[i];
+                fNonOrthDelta[f] = paND[i];
+                for (direction j = 0; j < 3; j++)
+                {
+                    Sf[3*f+j] = paSf[i][j];
+                    corr[3*f+j] = paCorr[i][j];
+                    dO[3*f+j] = paCf[i][j] - C[a][j];
+                    dN[3*f+j] = pbCf[i][j] - C[b][j];
+                }
+            }
         }
     }
 
@@ -1353,7 +1438,7 @@ void solveRegion
     forAll(mesh.boundary(), patchi)
     {
         const fvPatch& fvp = mesh.boundary()[patchi];
-        if (fvp.type() == "empty")
+        if (fvp.type() == "empty" || isA<cyclicFvPatch>(fvp))
         {
             // A 2D case's front and back.  OpenFOAM gives an empty patch no
             // finite-volume faces, so it adds nothing to any equation; its
@@ -1377,8 +1462,17 @@ void solveRegion
                     bNutType[b] = GS_ZERO_GRADIENT;
                 }
             }
-            Info<< "    " << fvp.name().c_str() << " (empty, " << pp.size()
-                << " faces): not solved, a 2D case" << endl;
+            if (fvp.type() == "empty")
+            {
+                Info<< "    " << fvp.name().c_str() << " (empty, " << pp.size()
+                    << " faces): not solved, a 2D case" << endl;
+            }
+            else
+            {
+                Info<< "    " << fvp.name().c_str() << " (cyclic with "
+                    << refCast<const cyclicFvPatch>(fvp).nbrPatch().name() << ", "
+                    << pp.size() << " faces): internal faces on the GPU" << endl;
+            }
             continue;
         }
         if
@@ -1546,14 +1640,14 @@ void solveRegion
 
     gsMesh gm;
     gm.nCells = nC;
-    gm.nInternalFaces = nF;
+    gm.nInternalFaces = nFd;
     gm.nBoundaryFaces = nB;
     gm.owner = owner.data();
     gm.neighbour = neighbour.data();
-    gm.weights = mesh.weights().primitiveField().cdata();
+    gm.weights = fWeights.data();
     gm.Sf = Sf.data();
-    gm.magSf = mesh.magSf().primitiveField().cdata();
-    gm.nonOrthDeltaCoeffs = mesh.nonOrthDeltaCoeffs().primitiveField().cdata();
+    gm.magSf = fMagSf.data();
+    gm.nonOrthDeltaCoeffs = fNonOrthDelta.data();
     gm.nonOrthCorrectionVectors = corr.data();
     gm.dOwner = dO.data();
     gm.dNeighbour = dN.data();
@@ -1602,7 +1696,7 @@ void solveRegion
     }
 
     // ------------------------------------------------------------- fields
-    std::vector<double> hU(3*nC), hp(nC), hphi(nF + nB);
+    std::vector<double> hU(3*nC), hp(nC), hphi(nFd + nB);
     std::vector<double> hk, heps, hnut;
     auto pack = [&]()
     {
@@ -1612,12 +1706,20 @@ void solveRegion
             hp[c] = p[c];
         }
         for (label f = 0; f < nF; f++) hphi[f] = phi[f];
+        for (const cycPair& cy : cycs)
+        {
+            forAll(phi.boundaryField()[cy.patch], i)
+            {
+                hphi[cy.start + i] = phi.boundaryField()[cy.patch][i];
+            }
+        }
         forAll(mesh.boundary(), patchi)
         {
             const label b0 = mesh.boundary()[patchi].start() - nF;
+            const bool cyc = isA<cyclicFvPatch>(mesh.boundary()[patchi]);
             forAll(phi.boundaryField()[patchi], i)
             {
-                hphi[nF + b0 + i] = phi.boundaryField()[patchi][i];
+                hphi[nFd + b0 + i] = cyc ? 0 : phi.boundaryField()[patchi][i];
             }
         }
     };
@@ -1635,10 +1737,19 @@ void solveRegion
         for (label f = 0; f < nF; f++) phi[f] = hphi[f];
         forAll(mesh.boundary(), patchi)
         {
+            if (isA<cyclicFvPatch>(mesh.boundary()[patchi])) continue;
             const label b0 = mesh.boundary()[patchi].start() - nF;
             forAll(phi.boundaryFieldRef()[patchi], i)
             {
-                phi.boundaryFieldRef()[patchi][i] = hphi[nF + b0 + i];
+                phi.boundaryFieldRef()[patchi][i] = hphi[nFd + b0 + i];
+            }
+        }
+        for (const cycPair& cy : cycs)
+        {
+            forAll(phi.boundaryField()[cy.patch], i)
+            {
+                phi.boundaryFieldRef()[cy.patch][i] = hphi[cy.start + i];
+                phi.boundaryFieldRef()[cy.nbr][i] = -hphi[cy.start + i];
             }
         }
         U.correctBoundaryConditions();
@@ -2137,7 +2248,7 @@ void solveRegion
                     const word t = pT.type();
                     // a 2D case's empty patch has no faces: its slots keep
                     // the zero-gradient default and add nothing
-                    if (t == "empty") continue;
+                    if (t == "empty" || t == "cyclic") continue;
                     int code = -1;
                     if (t == "fixedValue") code = GSE_FIXED_VALUE;
                     else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")
@@ -2180,7 +2291,7 @@ void solveRegion
                     const word t = pT.type();
                     // a 2D case's empty patch has no faces: its slots keep
                     // the zero-gradient default and add nothing
-                    if (t == "empty") continue;
+                    if (t == "empty" || t == "cyclic") continue;
                     int code = -1;
                     if (t == "fixedValue") code = GSE_FIXED_VALUE;
                     else if (t == "zeroGradient" || t == "symmetry" || t == "symmetryPlane" || t == "slip")

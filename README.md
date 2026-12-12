@@ -31,7 +31,7 @@ cases.
 | Run | serial, one GPU, double precision. No `-parallel`, no SIMPLEC (`consistent yes`) |
 | Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
 | Turbulence | `laminar` (`Stokes`); RAS `kEpsilon` or `realizableKE` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs`, `kMin`, `nutMaxCoeff`) |
-| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not `wedge`, `cyclic`, `cyclicAMI` or `processor` |
+| Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases), translational `cyclic` (in the fluid); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not rotational `cyclic`, `wedge`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
 | `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
@@ -316,7 +316,16 @@ RTX 4000 Ada (Linux); wall time includes start-up, about 0.5 s on the GPU.
 | heatedDuct (energy) | 8,000 | 16 / 11 | U 2.5e-6, p 2.3e-6, T 8.4e-7 | 1.0 s / 2.6 s |
 | foamMultiRunHeatedDuct (3 regions) | 124,800 | 15 / 15 | fields not compared (binary) | 21 s / 9 s |
 | stripChannelRAS | | | refused: kOmegaSST (kEpsilon or realizableKE only) | |
-| cyclicConjugate | | | refused: `cyclic` patches | |
+| cyclicConjugate (cyclic sides) | 1,600 | 11 / 11 | U 3.5e-10, p 3.8e-11, T 6.0e-9 (solid 4.9e-9) | 4.3 s / 1.5 s |
+
+**Cyclic patches.** Each pair of matched faces of a translational `cyclic` patch pair becomes one
+more internal face on the GPU, joining the two cells with OpenFOAM's cyclic weights and
+coefficients, so every equation (momentum, pressure, turbulence, temperature) treats it as the
+internal face it is. Besides cyclicConjugate, a laminar duct made periodic across its width with
+the inflow at 17 degrees to the axis, so that the flow crosses the cyclic faces: the coupled mode
+with energy matched coupledSimpleFoam (12 iterations each; U 7.6e-7, p 3.6e-8, T 7.5e-9) and the
+SIMPLE mode matched `foamRun` (115 iterations each; U 2.0e-6, p 8.5e-8). A rotational cyclic,
+and a cyclic only one or two cells across (which would join two cells twice), are refused.
 
 The differences are at the outer-iteration tolerance (the two solvers stop on slightly different
 iterations), not a different answer. On meshes this small the GPU has no advantage: start-up and
