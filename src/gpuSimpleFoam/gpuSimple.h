@@ -257,6 +257,12 @@ typedef struct
     int fallback;           /* a failed solve is repeated with the other one */
     double residualFloor;   /* velocity normalisation floor, as coupledSimpleFoam */
     const char* amgxConfig; /* NULL: the default; else the case's (no tolerance) */
+    double pseudoCo;        /* > 0: coupledSimpleFoam's pseudo-time damping, V/dtau
+                               on the momentum diagonal and V/dtau U_old on the
+                               right-hand side, dtau = pseudoCo h/max(|U|, 0.05 Uref),
+                               h = V^(1/3); not in the Rhie-Chow Df, so the
+                               converged answer does not depend on it */
+    double pseudoUref;      /* > 0: Uref; else max |U| over cells and boundary faces */
 } gsCoupledControls;
 
 typedef struct
