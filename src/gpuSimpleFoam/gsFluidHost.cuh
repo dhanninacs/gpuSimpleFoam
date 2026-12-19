@@ -41,6 +41,8 @@ struct State
     double *gradH, *gradRho, *hGradB, *rhorAU;
     // energy matrix
     double *hLower, *hUpper, *hE, *hIc, *hBc, *hDiag, *hRowSum, *hRhs;
+    double* psi = nullptr;        // perfectGas: 1/(R*T)
+    double totalV = 0;            // the domain's volume
     // RAS: the thermo's nu = mu/rho, alphat, alphaEff = kappa/Cp + alphat
     double *nu = nullptr, *nub, *alphat, *alphatb, *aEff, *aEffb;
     // buoyant pressure
@@ -189,7 +191,8 @@ void gsFluidAlphat(gsSolverImpl& s, gsf::State& f)
     kFTAlphat<<<blocks(m.nC), TPB>>>(m.nC, f.rho, s.tnut, f.c.Prt, f.alphat);
     kFTAlphatB<<<blocks(m.nB), TPB>>>
     (
-        m, s.ctl, f.c.PrtWall, f.c.Prt, s.tk, f.nub, f.rhob, f.aheb, s.tnutb, f.alphatb
+        m, s.ctl, f.c.PrtWall, f.c.Prt, f.c.alphatWallSimple, s.tk, f.nub, f.rhob, f.aheb,
+        s.tnutb, f.alphatb
     );
     kFTAdd<<<blocks(m.nC), TPB>>>(m.nC, f.ahe, f.alphat, f.aEff);
     kFTAdd<<<blocks(m.nB), TPB>>>(m.nB, f.aheb, f.alphatb, f.aEffb);
@@ -254,7 +257,7 @@ int gsFluidInit
         f->th = FluidThermo
         {
             c->Cp, c->Tref, c->hsRef, c->rho0, c->T0, c->beta, c->mu, c->rPr,
-            c->Ttol, c->TmaxIter
+            c->Ttol, c->TmaxIter, c->perfectGas, c->R
         };
         const size_t nC = m.nC, nB = m.nB, nF = m.nF;
         auto alloc = [&s](const size_t n) { return s.track(dalloc<double>(n)); };
@@ -269,6 +272,15 @@ int gsFluidInit
         f->rho = alloc(nC); f->rhob = alloc(nB); f->rhoT = alloc(nC); f->rhoTb = alloc(nB);
         f->mu = alloc(nC); f->mub = alloc(nB); f->ahe = alloc(nC); f->aheb = alloc(nB);
         f->zero = alloc(nC);
+        f->psi = alloc(nC);
+        {
+            std::vector<double> one(nC, 1.0);
+            up(f->psi, one.data(), nC);
+            s.zeroAcc();
+            kFluidContinuity<<<blocks(m.nC), TPB>>>(m, f->psi, f->zero, s.acc);
+            double a;
+            s.readAcc(a, f->totalV);
+        }
         f->gh = alloc(nC); f->ghB = alloc(nB); f->ghf = alloc(nF); f->ghfB = alloc(nB);
         f->netForce = alloc(3*nC); f->K = alloc(nC); f->Kb = alloc(nB);
         f->gradH = alloc(3*nC); f->gradRho = alloc(3*nC); f->hGradB = alloc(nB);
@@ -420,6 +432,22 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         );
         kPOffVals<<<blocks(m.nF), TPB>>>(m.nF, s.gP, s.upPos, s.loPos, s.vals);
         double tSolve = 0, tSetup = 0;
+        // compressible closed domain: p_rgh's level before the solve
+        double level0 = 0, unused = 0;
+        gsControls pc = ctl;
+        if (f.c.adjustMass && ctl.pRefCell >= 0)
+        {
+            // pin the reference cell at its current value: the pin then
+            // asks for no change of level, which a partial (relTol) solve
+            // would make unevenly
+            GS_CUDA(cudaMemcpy(&pc.pRefValue, s.p + ctl.pRefCell, sizeof(double), cudaMemcpyDeviceToHost));
+        }
+        if (f.c.adjustMass)
+        {
+            s.zeroAcc();
+            kFluidContinuity<<<blocks(m.nC), TPB>>>(m, s.p, f.zero, s.acc);
+            s.readAcc(unused, level0);
+        }
         for (int corr = 0; corr <= ctl.nNonOrthCorr; corr++)
         {
             if (corrected)
@@ -429,7 +457,7 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
             }
             kPCells<<<blocks(m.nC), TPB>>>
             (
-                m, ctl, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, corrected, s.pic, s.pbc,
+                m, pc, s.gP, s.phiHbyA, s.phiHbyAB, s.fcP, corrected, s.pic, s.pbc,
                 s.pDiag, s.pDiagFull, s.pB, s.vals, s.diagPos
             );
             s.sync();
@@ -443,6 +471,18 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
             gsPressureSolve(s, rep, r0, ctl.pTolerance, ctl.pRelTol, ctl.pMaxIter, r, its, tSolve, tSetup);
             rep->pIters += its;
             rep->pFinal = r;
+            kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, f.pGradB, s.pb);
+        }
+        if (f.c.adjustMass)
+        {
+            // the singular equation's solution keeps the old mean level (the
+            // fluxes and the force do not depend on it; the mass correction
+            // below sets it)
+            double level1;
+            s.zeroAcc();
+            kFluidContinuity<<<blocks(m.nC), TPB>>>(m, s.p, f.zero, s.acc);
+            s.readAcc(unused, level1);
+            kFluidShift<<<blocks(m.nC), TPB>>>(m.nC, (level0 - level1)/f.totalV, s.p);
             kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, f.pGradB, s.pb);
         }
         kFlux<<<blocks(m.nF), TPB>>>(m, s.phiHbyA, s.gP, s.fcP, corrected, s.p, s.phi);
@@ -472,6 +512,23 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         // p = p_rgh + rho*gh + pRef; rho = thermo.rho()
         kFluidP<<<blocks(m.nC), TPB>>>(m.nC, s.p, f.rho, f.gh, f.c.pRef, f.pA);
         kFluidP<<<blocks(m.nB), TPB>>>(m.nB, s.pb, f.rhob, f.ghB, f.c.pRef, f.pAb);
+        if (f.c.adjustMass)
+        {
+            // p += (initialMass - domainIntegrate(thermo.rho))/domainIntegrate(psi);
+            // p_rgh = p - rho*gh - pRef; p_rgh.correctBoundaryConditions()
+            double mThermo, mPsi;
+            s.zeroAcc();
+            kFluidContinuity<<<blocks(m.nC), TPB>>>(m, f.rhoT, f.zero, s.acc);
+            s.readAcc(dummy, mThermo);
+            kFluidPsi<<<blocks(m.nC), TPB>>>(m.nC, f.th, f.T, f.psi);
+            s.zeroAcc();
+            kFluidContinuity<<<blocks(m.nC), TPB>>>(m, f.psi, f.zero, s.acc);
+            s.readAcc(dummy, mPsi);
+            const double dp = (f.c.initialMass - mThermo)/mPsi;
+            kFluidAdjustP<<<blocks(m.nC), TPB>>>(m.nC, dp, f.rho, f.gh, f.c.pRef, f.pA, s.p);
+            kFluidAdjustP<<<blocks(m.nB), TPB>>>(m.nB, dp, f.rhob, f.ghB, f.c.pRef, f.pAb, nullptr);
+            kFluidPEval<<<blocks(m.nB), TPB>>>(m, s.p, f.pGradB, s.pb);
+        }
         GS_CUDA(cudaMemcpyAsync(f.rho, f.rhoT, size_t(m.nC)*sizeof(double), cudaMemcpyDeviceToDevice));
         GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
         s.sync();

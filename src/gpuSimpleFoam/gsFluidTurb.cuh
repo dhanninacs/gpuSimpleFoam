@@ -268,13 +268,14 @@ __global__ void kFTAlphat
     alphat[i] = rho[i]*nut[i]/Prt;
 }
 
-//- alphat on the boundary: alphatJayatillekeWallFunction on nut wall-function
-//  faces (Prt the patch's), calculated rho*nut/Prt elsewhere
+//- alphat on the boundary: alphatJayatillekeWallFunction (or
+//  alphatWallFunction) on nut wall-function faces (Prt the patch's),
+//  calculated rho*nut/Prt elsewhere
 __global__ void kFTAlphatB
 (
     const DMesh m, const gsControls ctl, const double PrtWall, const double Prt,
-    const double* k, const double* nub, const double* rhob, const double* aheb,
-    const double* nutb, double* alphatb
+    const int simpleWall, const double* k, const double* nub, const double* rhob,
+    const double* aheb, const double* nutb, double* alphatb
 )
 {
     const int b = blockIdx.x*blockDim.x + threadIdx.x;
@@ -282,6 +283,12 @@ __global__ void kFTAlphatB
     if (m.bNutType[b] != GS_WALL_FUNCTION)
     {
         alphatb[b] = rhob[b]*nutb[b]/Prt;
+        return;
+    }
+    if (simpleWall)
+    {
+        // compressible::alphatWallFunction: rho_w*nut_w/Prt
+        alphatb[b] = rhob[b]*nutb[b]/PrtWall;
         return;
     }
     const double E = ctl.wfE, kappa = ctl.wfKappa;

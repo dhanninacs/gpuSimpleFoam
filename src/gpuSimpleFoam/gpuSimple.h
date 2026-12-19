@@ -496,7 +496,7 @@ GS_API const char* gsaLastError(void);
 
 /* gpuFluidFoam: buoyant flow with heat transfer, OpenFOAM 14's fluid module
    (foamRun -solver fluid), steady, laminar or RAS kEpsilon, with heRhoThermo, pureMixture,
-   constTransport, hConstThermo, the Boussinesq equation of state and
+   constTransport, hConstThermo, the Boussinesq or perfectGas equation of state and
    sensibleEnthalpy. gsCreate as for gpuSimpleFoam (nu unused, p is p_rgh,
    every non-fixed-value p_rgh face fixedFluxPressure), gsSetFields with the
    mass flux, then gsFluidInit. */
@@ -519,7 +519,15 @@ typedef struct
                                      the same, with the model's constants, and
                                      gsSetTurbulence uploads k, epsilon, nut */
     double Prt;                   /* unityLewisEddyDiffusivity Prt (1) */
-    double PrtWall;               /* alphatJayatillekeWallFunction Prt (0.85) */
+    double PrtWall;               /* the alphat wall function's Prt (0.85) */
+    int alphatWallSimple;         /* 1: compressible::alphatWallFunction,
+                                     0: alphatJayatillekeWallFunction */
+    int perfectGas;               /* equationOfState perfectGas (else
+                                     Boussinesq; rho0, T0, beta unused) */
+    double R;                     /* perfectGas: RR/molWeight */
+    int adjustMass;               /* steady closed domain, perfectGas: the
+                                     pressure level keeps initialMass */
+    double initialMass;           /* fvc::domainIntegrate(rho) at start */
 } gsFluidControls;
 
 typedef struct

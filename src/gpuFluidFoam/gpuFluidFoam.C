@@ -3,7 +3,7 @@
 
   OpenFOAM 14's `fluid` module (buoyant flow with heat transfer) for steady
   cases, laminar or RAS kEpsilon with wall functions, with heRhoThermo, pureMixture, constTransport, hConstThermo,
-  the Boussinesq equation of state and sensibleEnthalpy.  The case is read and
+  the Boussinesq or perfectGas equation of state and sensibleEnthalpy.  The case is read and
   set up by OpenFOAM's own `fluid` solver object (thermo, p, p_rgh, rho, phi,
   netForce, gh, ghf exactly as foamRun makes them), then every SIMPLE
   iteration (momentum, energy, buoyant pressure corrector) runs on the GPU in
@@ -195,10 +195,16 @@ int main(int argc, char *argv[])
         requireWord(tt, "mixture", "pureMixture", "thermoType");
         requireWord(tt, "transport", "const", "thermoType");
         requireWord(tt, "thermo", "hConst", "thermoType");
-        requireWord(tt, "equationOfState", "Boussinesq", "thermoType");
+        const word eos = tt.lookup<word>("equationOfState");
+        if (eos != "Boussinesq" && eos != "perfectGas")
+        {
+            refuse("thermoType equationOfState " + eos + " (Boussinesq or perfectGas)");
+        }
         requireWord(tt, "specie", "specie", "thermoType");
         requireWord(tt, "energy", "sensibleEnthalpy", "thermoType");
     }
+    const bool perfectGas =
+        phys.subDict("thermoType").lookup<word>("equationOfState") == "perfectGas";
     const dictionary& mix = phys.subDict("mixture");
     if (mix.subDict("transport").found("kappa"))
     {
@@ -346,6 +352,7 @@ int main(int argc, char *argv[])
     std::vector<int> bKType, bEpsType, bNutType, wallCell;
     std::vector<double> bKRef, bEpsRef, bY, kb, epsb, nutb, alphatB;
     scalar PrtWall = -1;
+    int alphatSimple = -1;
     scalar wfCmu = -1, wfKappa = -1, wfE = -1, wfYPlusLam = -1;
     if (ras)
     {
@@ -406,14 +413,19 @@ int main(int argc, char *argv[])
             if
             (
                 ptype != "wall" || kt != "kqRWallFunction" || et != "epsilonWallFunction"
-             || nt != "nutkWallFunction" || at != "compressible::alphatJayatillekeWallFunction"
+             || nt != "nutkWallFunction"
+             || (
+                    at != "compressible::alphatJayatillekeWallFunction"
+                 && at != "compressible::alphatWallFunction"
+                )
             )
             {
                 refuse
                 (
                     "patch " + fvp.name() + " with k " + kt + ", epsilon " + et + ", nut " + nt
                   + ", alphat " + at + " (RAS: walls with kqRWallFunction, epsilonWallFunction,"
-                    " nutkWallFunction and compressible::alphatJayatillekeWallFunction)"
+                    " nutkWallFunction and compressible::alphatJayatillekeWallFunction"
+                    " or compressible::alphatWallFunction)"
                 );
             }
             const scalar pw =
@@ -423,6 +435,12 @@ int main(int argc, char *argv[])
                 refuse("different alphatJayatillekeWallFunction Prt on different patches");
             }
             PrtWall = pw;
+            const int simple = at == "compressible::alphatWallFunction" ? 1 : 0;
+            if (alphatSimple >= 0 && simple != alphatSimple)
+            {
+                refuse("different alphat wall functions on different patches");
+            }
+            alphatSimple = simple;
             const nutWallFunctionFvPatchScalarField& nw =
                 refCast<const nutWallFunctionFvPatchScalarField>(nut.boundaryField()[patchi]);
             if (wfKappa > 0 && (nw.Cmu() != wfCmu || nw.kappa() != wfKappa || nw.E() != wfE))
@@ -539,6 +557,11 @@ int main(int argc, char *argv[])
         label refCell = -1;
         scalar refValue = 0;
         ctl.pRefCell = -1;
+        // OpenFOAM's pressureReference sets a reference cell only where the
+        // thermo is incompressible (Boussinesq): a compressible closed domain
+        // solves the singular p_rgh equation and its level comes from the
+        // mass correction. The GPU solve pins a cell to be well posed, then
+        // gsFluidIterate restores p_rgh's mean level before that correction.
         if (setRefCell(p, p_rgh, pimpleDict, refCell, refValue))
         {
             ctl.pRefCell = refCell;
@@ -597,14 +620,22 @@ int main(int argc, char *argv[])
     std::memset(&fc, 0, sizeof(fc));
     {
         const dictionary& td = mix.subDict("thermodynamics");
-        const dictionary& ed = mix.subDict("equationOfState");
         const dictionary& trd = mix.subDict("transport");
         fc.Cp = td.lookup<scalar>("Cp");
         fc.Tref = td.lookupOrDefault<scalar>("Tref", constant::thermodynamic::Tstd);
         fc.hsRef = td.lookupOrDefault<scalar>("hsRef", 0);
-        fc.rho0 = ed.lookup<scalar>("rho0");
-        fc.T0 = ed.lookup<scalar>("T0");
-        fc.beta = ed.lookup<scalar>("beta");
+        if (perfectGas)
+        {
+            fc.perfectGas = 1;
+            fc.R = constant::thermodynamic::RR/mix.subDict("specie").lookup<scalar>("molWeight");
+        }
+        else
+        {
+            const dictionary& ed = mix.subDict("equationOfState");
+            fc.rho0 = ed.lookup<scalar>("rho0");
+            fc.T0 = ed.lookup<scalar>("T0");
+            fc.beta = ed.lookup<scalar>("beta");
+        }
         fc.mu = trd.lookup<scalar>("mu");
         fc.rPr = 1.0/trd.lookup<scalar>("Pr");
         fc.Ttol = 1e-4;
@@ -625,11 +656,24 @@ int main(int argc, char *argv[])
         fc.hMaxIter = sh.lookupOrDefault<label>("maxIter", 1000);
     }
     fc.turbulence = ras ? 1 : 0;
+    // steady closed domain (p_rgh needs a reference), compressible: the
+    // pressure level keeps the initial mass
+    fc.adjustMass = perfectGas && p_rgh.needReference() ? 1 : 0;
+    fc.initialMass = gSum(mesh.V().primitiveField()*rho.primitiveField());
     fc.Prt = Prt;
     fc.PrtWall = PrtWall;
+    fc.alphatWallSimple = alphatSimple > 0 ? 1 : 0;
 
-    Info<< gsName << ": " << nC << " cells, Boussinesq (rho0 " << fc.rho0 << ", beta "
-        << fc.beta << ", T0 " << fc.T0 << "), Cp " << fc.Cp << ", mu " << fc.mu
+    Info<< gsName << ": " << nC << " cells, ";
+    if (perfectGas)
+    {
+        Info<< "perfectGas (R " << fc.R << (fc.adjustMass ? ", closed domain" : "") << ")";
+    }
+    else
+    {
+        Info<< "Boussinesq (rho0 " << fc.rho0 << ", beta " << fc.beta << ", T0 " << fc.T0 << ")";
+    }
+    Info<< ", Cp " << fc.Cp << ", mu " << fc.mu
         << (ras ? ", RAS kEpsilon" : ", laminar") << ", relaxation U " << ctl.alphaU << " h " << fc.alphaH
         << " p_rgh " << fc.alphaNetForce << ", pRefCell " << ctl.pRefCell
         << ", Laplacian " << (laplacianCorrected ? "corrected" : "uncorrected")

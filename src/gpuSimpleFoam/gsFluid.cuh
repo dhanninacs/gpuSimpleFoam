@@ -16,8 +16,8 @@
 
 #include "gsFlow.cuh"
 
-//- heRhoThermo<pureMixture<constTransport<hConstThermo<Boussinesq>>>>,
-//  sensibleEnthalpy
+//- heRhoThermo<pureMixture<constTransport<hConstThermo<EoS>>>>,
+//  sensibleEnthalpy, EoS Boussinesq or perfectGas
 struct FluidThermo
 {
     double Cp, Tref, hsRef;       // hConstThermo
@@ -25,18 +25,31 @@ struct FluidThermo
     double mu, rPr;               // constTransport (constant Pr)
     double tol;                   // species::thermo tol_ (Ttol = T0*tol)
     int maxIter;                  // species::thermo maxIter_
+    int perfectGas;               // 1: perfectGas (R), 0: Boussinesq
+    double R;                     // specie::R() = RR/molWeight
 };
 
-//- Boussinesq::rho
+//- Boussinesq::rho, perfectGas::rho = p/(R*T)
 __device__ inline double fRho(const FluidThermo& t, const double p, const double T)
 {
+    if (t.perfectGas)
+    {
+        return p/(t.R*T);
+    }
     return t.rho0*(1.0 - t.beta*(T - t.T0));
 }
 
-//- hConstThermo::hs = Cp*(T - Tref) + hsRef + Boussinesq::h (p/rho)
+//- perfectGas::psi = 1/(R*T); Boussinesq 0
+__device__ inline double fPsi(const FluidThermo& t, const double T)
+{
+    return t.perfectGas ? 1.0/(t.R*T) : 0.0;
+}
+
+//- hConstThermo::hs = Cp*(T - Tref) + hsRef + EoS::h, which is p/rho for
+//  Boussinesq and 0 for perfectGas
 __device__ inline double fHs(const FluidThermo& t, const double p, const double T)
 {
-    return t.Cp*(T - t.Tref) + t.hsRef + p/fRho(t, p, T);
+    return t.Cp*(T - t.Tref) + t.hsRef + (t.perfectGas ? 0.0 : p/fRho(t, p, T));
 }
 
 //- hConstThermo::Cp = Cp + Boussinesq::Cp (0)
@@ -493,6 +506,39 @@ __global__ void kFluidP
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= n) return;
     p[i] = prgh[i] + rho[i]*gh[i] + pRef;
+}
+
+//- psi = 1/(R*T), cells
+__global__ void kFluidPsi(const int n, const FluidThermo th, const double* T, double* psi)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    psi[i] = fPsi(th, T[i]);
+}
+
+//- The closed-domain mass correction: p += dp, then p_rgh = p - rho*gh - pRef
+//  (cells; or boundary faces, where only p is set and p_rgh is evaluated after)
+__global__ void kFluidAdjustP
+(
+    const int n, const double dp, const double* rho, const double* gh,
+    const double pRef, double* p, double* prgh
+)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    p[i] += dp;
+    if (prgh)
+    {
+        prgh[i] = p[i] - rho[i]*gh[i] - pRef;
+    }
+}
+
+//- x += d, cells
+__global__ void kFluidShift(const int n, const double d, double* x)
+{
+    const int i = blockIdx.x*blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] += d;
 }
 
 //- -netForce, so that kUSource's B - V*gp is B + V*netForce (UEqn == netForce)

@@ -553,13 +553,13 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 |---|---|
 | Time | steady (`steadyState`), SIMPLE with one corrector |
 | Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
-| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst`, `Boussinesq`, `sensibleEnthalpy` |
-| Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` on the walls |
+| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst`, `Boussinesq` or `perfectGas` (closed domains: the pressure level keeps the initial mass, as in `foamRun`), `sensibleEnthalpy` |
+| Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` or `compressible::alphatWallFunction` on the walls |
 | Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `bounded Gauss upwind` for k and epsilon; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | AmgX, or `gpuAMG yes;` in `p_rgh` |
 
-Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, `perfectGas` and other equations of
+Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, other equations of
 state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
 moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
 
@@ -591,8 +591,22 @@ same tolerances: over 50 iterations every field agrees within 1.6e-11 of its ran
 Changing the wall function's `Prt` from 0.85 to 0.86 moves the fields by 1e-4 to 9e-3
 of their range.
 
-Next: `perfectGas` in closed domains, transient runs,
-then two-way conjugate heat transfer.
+`perfectGas` in a closed domain: OpenFOAM's `buoyantCavity` (78,750 cells) with the
+settings above (`kEpsilon`, `nutkWallFunction`, upwind, uncorrected Laplacians,
+`momentumPredictor yes`; the case's own `alphatWallFunction`). Here OpenFOAM sets no
+pressure reference: `p_rgh`'s equation is singular, and its level comes from the mass
+correction after the solve, so each linear solver leaves its own level and no two
+agree to round-off. The GPU pins a cell at its current value and keeps the mean level,
+so with tolerances 1e-13 over 50 iterations the fields agree within 4e-7 of their range
+at iteration 10 and 3e-8 to 6e-8 at iteration 50 (`p_rgh` apart from its level, which
+differs by 1e-4 Pa); changing `molWeight` by 0.01 moves them by 1e-3 to 2e-2. Run with
+the tutorial's own tolerances for 3,000 iterations, both reach the same residuals
+(Ux 3.8e-5 against 3.3e-5, p_rgh 3.6e-5 against 3.5e-5) in 32 s on the GPU and 295 s in
+`foamRun` (one CPU core). Both are still drifting slowly then, by the same amount, and
+are within that drift of each other.
+
+Next: k-omega SST, `limitedLinear` and `momentumPredictor no` (`buoyantCavity` as
+shipped), transient runs, then two-way conjugate heat transfer.
 
 ## solver gpuAMG for any OpenFOAM solver
 
