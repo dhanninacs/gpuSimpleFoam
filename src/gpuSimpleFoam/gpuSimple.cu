@@ -41,11 +41,13 @@
 #include "gsFlow.cuh"
 #include "gsKEpsilon.cuh"
 #include "gsKOmegaSST.cuh"
+#include "gsFluid.cuh"
 
 
 // ---------------------------------------------------------------- the solver
 
 namespace gse { struct State; }
+namespace gsf { struct State; }
 
 struct gsSolverImpl
 {
@@ -110,6 +112,8 @@ struct gsSolverImpl
     struct gscState* coupled = nullptr;
     //- the energy / conjugate state (gsEnergyInit), NULL without solveEnergy
     gse::State* energy = nullptr;
+    //- the buoyant-flow state (gsFluidInit), NULL otherwise
+    gsf::State* fluid = nullptr;
     //- transient (gsTransientInit): PISO controls and the old time's U, phi
     bool transient = false;
     gsTransientControls tc;
@@ -2994,10 +2998,17 @@ int gsEnergyGetFields(gsSolver sp, double* T, double* Tb, double* Ts, double* Tw
 }
 
 
+} // extern "C"
+
+#include "gsFluidHost.cuh"
+
+extern "C" {
+
 void gsDestroy(gsSolver s)
 {
     if (!s) return;
     delete s->energy;
+    delete s->fluid;
     gscDestroy(s->coupled);
     delete s->amg;
     if (s->pSlv) AMGX_solver_destroy(s->pSlv);

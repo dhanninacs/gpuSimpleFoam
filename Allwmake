@@ -51,5 +51,7 @@ echo "Built $FOAM_USER_APPBIN/gpuSimpleFoam"
 wmake "$@" src/gpuPimpleFoam || exit $?
 echo "Built $FOAM_USER_APPBIN/gpuPimpleFoam"
 
+wmake "$@" src/gpuFluidFoam || exit $?
+echo "Built $FOAM_USER_APPBIN/gpuFluidFoam"
 wmake "$@" src/gpuAMGSolvers || exit $?
 echo "Built $FOAM_USER_LIBBIN/libgpuAMGSolvers.so"

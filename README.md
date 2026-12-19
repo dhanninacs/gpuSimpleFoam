@@ -538,6 +538,49 @@ in foamRun. Applying it a step early moved the result by 5e-3 of range.
 The differences fall with the solver tolerances: what is left is the linear solves, not the
 discretisation.
 
+## gpuFluidFoam: buoyant flow (experimental)
+
+`gpuFluidFoam` is `foamRun -solver fluid` (buoyant flow with heat transfer) with each
+SIMPLE iteration on the GPU: the momentum predictor, the enthalpy equation and the
+thermo update, and the buoyant pressure corrector (`p_rgh`, the relaxed net force).
+OpenFOAM's own `fluid` solver object reads and sets up the case, as `foamRun` does,
+and writes the fields; only the iterations run on the GPU. Run it in the case
+directory in place of `foamRun`.
+
+It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
+
+| | |
+|---|---|
+| Time | steady (`steadyState`), SIMPLE with one corrector |
+| Momentum transport | laminar (`Stokes`) |
+| Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst`, `Boussinesq`, `sensibleEnthalpy` |
+| Heat flux | `unityLewisFourier` (the laminar default) |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
+| Pressure solver | AmgX, or `gpuAMG yes;` in `p_rgh` |
+
+Anything else is refused by name at start-up: RAS, `perfectGas` and other equations of
+state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
+moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
+
+**Validation.** OpenFOAM's `hotRoomBoussinesqSteady` tutorial, made laminar with
+`mu 0.05` (at the tutorial's `mu` a laminar run diverges in `foamRun` too), with every
+solver's tolerance 1e-13 and `relTol 0`: over 50 iterations every field `foamRun` writes
+agrees within this many times its range (RTX 4000 Ada, Linux).
+
+| Iteration | U | p_rgh | p | T | phi | rho |
+|---|---|---|---|---|---|---|
+| 10 | 5.5e-14 | 1.8e-13 | 4.7e-15 | 5.2e-14 | 6.8e-14 | 4.8e-14 |
+| 50 | 8.9e-14 | 6.3e-13 | 3.0e-14 | 2.4e-13 | 8.9e-14 | 2.4e-13 |
+
+The initial residuals of U, h and p_rgh agree with `foamRun`'s to 11-12 digits in every
+iteration. Raising `mu` by 1% moves the fields by 2.7e-3 to 4.8e-3 of their range, so the
+comparison does see a change of that size. gpuSimpleFoam's and gpuPimpleFoam's own
+results are unchanged by it (pitzDaily: the same fields to the last digit).
+
+Next: RAS with `alphat` wall functions, `perfectGas` in closed domains, transient runs,
+then two-way conjugate heat transfer.
+
 ## solver gpuAMG for any OpenFOAM solver
 
 `libgpuAMGSolvers` makes gpuAMG an OpenFOAM linear solver. Any solver can then solve its

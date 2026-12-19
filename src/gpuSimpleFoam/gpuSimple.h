@@ -494,6 +494,58 @@ GS_API void gsaDestroy(gsaMatrix a);
 
 GS_API const char* gsaLastError(void);
 
+/* gpuFluidFoam: buoyant flow with heat transfer, OpenFOAM 14's fluid module
+   (foamRun -solver fluid), steady and laminar, with heRhoThermo, pureMixture,
+   constTransport, hConstThermo, the Boussinesq equation of state and
+   sensibleEnthalpy. gsCreate as for gpuSimpleFoam (nu unused, p is p_rgh,
+   every non-fixed-value p_rgh face fixedFluxPressure), gsSetFields with the
+   mass flux, then gsFluidInit. */
+typedef struct
+{
+    double Cp, Tref, hsRef;       /* hConstThermo */
+    double rho0, T0, beta;        /* Boussinesq */
+    double mu, rPr;               /* constTransport: mu, 1/Pr */
+    double Ttol;                  /* species::thermo tol (1e-4) */
+    int TmaxIter;                 /* species::thermo maxIter (100) */
+    double g[3];
+    double pRef;                  /* buoyancy pRef */
+    double alphaH;                /* equation relaxation of h (<= 0: none) */
+    double alphaNetForce;         /* p_rgh's field relaxation factor (1: none) */
+    int boundedH;                 /* div(phi,h) bounded */
+    int boundedK;                 /* div(phi,K) bounded */
+    double hTolerance, hRelTol;
+    int hMaxIter;
+} gsFluidControls;
+
+typedef struct
+{
+    double hInitial, hFinal;
+    int hIters;
+    double tEnergy;
+} gsFluidReport;
+
+/* Cells (nCells), boundary faces (nBoundaryFaces), ghf on every face
+   (nInternalFaces + nBoundaryFaces), netForce 3*nCells. bTFixed: 1 where T
+   is fixed. p, pb: absolute pressure; prghB: p_rgh on the boundary. */
+GS_API int gsFluidInit
+(
+    gsSolver s, const gsFluidControls* c, const int* bTFixed,
+    const double* T, const double* Tb, const double* h, const double* hb,
+    const double* p, const double* pb, const double* prghB,
+    const double* rho, const double* rhob,
+    const double* gh, const double* ghB, const double* ghf, const double* netForce
+);
+
+/* One SIMPLE iteration: momentum, energy, buoyant pressure corrector */
+GS_API int gsFluidIterate(gsSolver s, gsReport* report, gsFluidReport* fluid);
+
+/* phi: nInternalFaces + nBoundaryFaces (mass flux) */
+GS_API int gsFluidGetFields
+(
+    gsSolver s, double* U, double* Ub, double* prgh, double* prghB, double* phi,
+    double* T, double* Tb, double* p, double* pb, double* rho, double* rhob
+);
+
 #ifdef __cplusplus
 }
 #endif
