@@ -552,14 +552,14 @@ It is the first step of OpenFOAM's `fluid` module on the GPU. For now it takes:
 | | |
 |---|---|
 | Time | steady (`steadyState`), SIMPLE with one corrector |
-| Momentum transport | laminar (`Stokes`) |
+| Momentum transport | laminar (`Stokes`), or RAS `kEpsilon` with `kqRWallFunction`, `epsilonWallFunction` and `nutkWallFunction` on every wall |
 | Thermo | `heRhoThermo`, `pureMixture`, `const` transport with a constant `Pr`, `hConst`, `Boussinesq`, `sensibleEnthalpy` |
-| Heat flux | `unityLewisFourier` (the laminar default) |
-| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `Gauss linear corrected` or `uncorrected` Laplacians |
+| Heat flux | `unityLewisFourier` (laminar) or `unityLewisEddyDiffusivity` (RAS, the defaults), with `compressible::alphatJayatillekeWallFunction` on the walls |
+| Schemes | `Gauss linear` gradients; `Gauss upwind` for U and h, `Gauss linear` for K, bounded or not; `bounded Gauss upwind` for k and epsilon; `Gauss linear corrected` or `uncorrected` Laplacians |
 | Boundaries | walls and patches: U `noSlip` or a constant `fixedValue`, `p_rgh` `fixedFluxPressure`, T a constant fixed value (`fixedValue`, `functionalFixedValue`) or `zeroGradient` |
 | Pressure solver | AmgX, or `gpuAMG yes;` in `p_rgh` |
 
-Anything else is refused by name at start-up: RAS, `perfectGas` and other equations of
+Anything else is refused by name at start-up: other RAS models and wall functions, inlets and outlets, `perfectGas` and other equations of
 state, transient runs, `transonic`, `consistent`, `fvModels`, `fvConstraints`, MRF and
 moving meshes among them. `residualControl` is read and ignored (the run goes to `endTime`).
 
@@ -578,7 +578,20 @@ iteration. Raising `mu` by 1% moves the fields by 2.7e-3 to 4.8e-3 of their rang
 comparison does see a change of that size. gpuSimpleFoam's and gpuPimpleFoam's own
 results are unchanged by it (pitzDaily: the same fields to the last digit).
 
-Next: RAS with `alphat` wall functions, `perfectGas` in closed domains, transient runs,
+The same tutorial as shipped (RAS `kEpsilon` with wall functions, `mu 1e-5`), with the
+same tolerances: over 50 iterations every field agrees within 1.6e-11 of its range,
+`alphat` included, and the initial residuals of U, h, p_rgh, epsilon and k within
+11-12 digits.
+
+| Iteration | U | p_rgh | T | k | epsilon | nut | alphat |
+|---|---|---|---|---|---|---|---|
+| 10 | 1.6e-12 | 1.1e-12 | 2.6e-12 | 2.0e-12 | 4.5e-12 | 1.6e-12 | 1.6e-12 |
+| 50 | 3.3e-12 | 8.0e-12 | 5.8e-12 | 1.6e-11 | 1.2e-11 | 9.3e-12 | 1.0e-11 |
+
+Changing the wall function's `Prt` from 0.85 to 0.86 moves the fields by 1e-4 to 9e-3
+of their range.
+
+Next: `perfectGas` in closed domains, transient runs,
 then two-way conjugate heat transfer.
 
 ## solver gpuAMG for any OpenFOAM solver

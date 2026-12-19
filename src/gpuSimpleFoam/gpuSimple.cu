@@ -42,6 +42,7 @@
 #include "gsKEpsilon.cuh"
 #include "gsKOmegaSST.cuh"
 #include "gsFluid.cuh"
+#include "gsFluidTurb.cuh"
 
 
 // ---------------------------------------------------------------- the solver

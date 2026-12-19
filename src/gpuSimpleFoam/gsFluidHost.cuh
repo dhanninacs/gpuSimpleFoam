@@ -6,7 +6,9 @@
 //   momentumPredictor     UEqn(rho, phi, rho*nuEff) == netForce
 //   thermophysicalPredictor  EEqn for h, then thermo.correct()
 //   correctBuoyantPressure   p_rgh, phi, netForce (relaxed), U, p, rho
-// for the steady, laminar case with fixed-flux-pressure walls.
+// for the steady case with fixed-flux-pressure walls.  With RAS kEpsilon,
+// alphat comes first (thermophysicalTransportPredictor) and k-epsilon last
+// (momentumTransportCorrector), as foamRun orders them.
 
 #pragma once
 
@@ -39,6 +41,8 @@ struct State
     double *gradH, *gradRho, *hGradB, *rhorAU;
     // energy matrix
     double *hLower, *hUpper, *hE, *hIc, *hBc, *hDiag, *hRowSum, *hRhs;
+    // RAS: the thermo's nu = mu/rho, alphat, alphaEff = kappa/Cp + alphat
+    double *nu = nullptr, *nub, *alphat, *alphatb, *aEff, *aEffb;
     // buoyant pressure
     double *rhorAUf, *ghGradRhof, *rhorAUfB, *ghGradRhofB, *pGradB;
     // Jacobi ring and reductions for h
@@ -106,6 +110,121 @@ void gsFluidSolveH
     rInit = r0;
     iters = accepted;
     f.prevIters = accepted;
+}
+
+//- k (mode 1) or epsilon (mode 0): gsSolverImpl::solveTurbulence with the
+//  compressible matrix (rho in the diffusivity and every source)
+void gsFluidSolveS
+(
+    gsSolverImpl& s, gsf::State& f, const int mode, double* x, double* xb,
+    const int* type, const double* ref, const double sigma, const double alpha,
+    const int* fix, const double tol, const double relTol, const int maxIter,
+    double& rInit, double& rFinal, int& iters
+)
+{
+    const DMesh& m = s.m;
+    const gsControls& ctl = s.ctl;
+    kFTGamma<<<blocks(m.nC), TPB>>>(m.nC, f.rho, s.tnut, sigma, f.nu, s.tGam);
+    kFTGamma<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, s.tnutb, sigma, f.nub, s.tGamB);
+    kGradSca<<<blocks(m.nC), TPB>>>(m, x, xb, s.tgS);
+    kSFaces<<<blocks(m.nF), TPB>>>(m, 1.0, 1, ctl.laplacianCorrected, 0.0, s.phi, x, s.tgS, s.tGam, s.sc);
+    kSBFaces<<<blocks(m.nB), TPB>>>(m, type, ref, s.phiB, xb, s.tGamB, mode == 0, s.sc);
+    kFTSCells<<<blocks(m.nC), TPB>>>
+    (
+        m, ctl, mode, alpha, 1, s.phi, s.phiB, x, s.tk, s.teps, s.tGk, f.rho, f.rhob, s.sc
+    );
+    kSFix<<<blocks(m.nC), TPB>>>(m, s.sc, fix, x, s.offC, s.tDiag, s.tRowSum, s.tB);
+
+    const int R = gsSolverImpl::maxBatch + 1;
+    GS_CUDA(cudaMemsetAsync(s.accS, 0, s.accSHost.size()*sizeof(double)));
+    kGatherS<<<blocks(m.nC), TPB>>>(m.nC, x, s.xRing[0], s.accS);
+    const int maxSweep = std::min(std::max(maxIter, 0), int(s.accSHost.size()/3) - 3);
+    int launched = 0, accepted = -1;
+    double r0 = 0, target = 0;
+    const int predicted = 1 + s.prevSIters[mode];
+    while (accepted < 0)
+    {
+        int nb = predicted > launched ? predicted - launched : 2;
+        nb = std::min(std::min(nb, gsSolverImpl::maxBatch), maxSweep + 1 - launched);
+        for (int i = launched; i < launched + nb; i++)
+        {
+            kJacobiRes1<<<blocks(m.nC), TPB>>>
+            (
+                m, s.offC, s.tDiag, s.tRowSum, s.xRing[i % R], s.xRing[(i + 1) % R],
+                s.tB, s.accS, i
+            );
+        }
+        GS_CUDA(cudaMemcpy
+        (
+            s.accSHost.data() + 3*launched, s.accS + 3*launched,
+            3*nb*sizeof(double), cudaMemcpyDeviceToHost
+        ));
+        for (int j = launched; j < launched + nb && accepted < 0; j++)
+        {
+            const double rj = s.accSHost[3*j]/(s.accSHost[3*j + 1] + 1e-20);
+            if (j == 0)
+            {
+                r0 = rj;
+                target = std::max(tol, relTol*r0);
+            }
+            if (rj <= target || j == maxSweep)
+            {
+                accepted = j;
+                rFinal = rj;
+                kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.xRing[j % R], x);
+            }
+        }
+        launched += nb;
+    }
+    rInit = r0;
+    iters = accepted;
+    s.prevSIters[mode] = accepted;
+    kEvalS<<<blocks(m.nB), TPB>>>(m, type, ref, s.phiB, x, xb, 0);
+}
+
+//- unityLewisEddyDiffusivity::predict(): alphat, then alphaEff
+void gsFluidAlphat(gsSolverImpl& s, gsf::State& f)
+{
+    const DMesh& m = s.m;
+    kFTAlphat<<<blocks(m.nC), TPB>>>(m.nC, f.rho, s.tnut, f.c.Prt, f.alphat);
+    kFTAlphatB<<<blocks(m.nB), TPB>>>
+    (
+        m, s.ctl, f.c.PrtWall, f.c.Prt, s.tk, f.nub, f.rhob, f.aheb, s.tnutb, f.alphatb
+    );
+    kFTAdd<<<blocks(m.nC), TPB>>>(m.nC, f.ahe, f.alphat, f.aEff);
+    kFTAdd<<<blocks(m.nB), TPB>>>(m.nB, f.aheb, f.alphatb, f.aEffb);
+}
+
+//- kEpsilon::correct() in its compressible form
+void gsFluidKEpsilon(gsSolverImpl& s, gsf::State& f, gsReport* rep)
+{
+    const DMesh& m = s.m;
+    const gsControls& ctl = s.ctl;
+    kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
+    kTurbProd<<<blocks(m.nC), TPB>>>(m, s.G, s.tnut, s.tGk);
+    kFTWallFn<<<blocks(m.nC), TPB>>>(m, ctl, s.U, s.Ub, s.tk, s.tnutb, f.nub, s.tGk, s.teps);
+    kEvalS<<<blocks(m.nB), TPB>>>(m, m.bEpsType, m.bEpsRef, s.phiB, s.teps, s.tepsb, 1);
+    gsFluidSolveS
+    (
+        s, f, 0, s.teps, s.tepsb, m.bEpsType, m.bEpsRef, ctl.sigmaEps, ctl.alphaEps,
+        m.wallCell, ctl.epsTolerance, ctl.epsRelTol, ctl.epsMaxIter,
+        rep->epsInitial, rep->epsFinal, rep->epsIters
+    );
+    kFTBoundEps<<<blocks(m.nC), TPB>>>(m.nC, ctl.Cmu, ctl.nutMaxCoeff, s.tk, f.nu, s.teps);
+    kFTBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl.Cmu, ctl.nutMaxCoeff, s.phiB, s.tkb, f.nub, s.tepsb);
+    gsFluidSolveS
+    (
+        s, f, 1, s.tk, s.tkb, m.bKType, m.bKRef, ctl.sigmak, ctl.alphaK,
+        nullptr, ctl.kTolerance, ctl.kRelTol, ctl.kMaxIter,
+        rep->kInitial, rep->kFinal, rep->kIters
+    );
+    kBoundMin<<<blocks(m.nC), TPB>>>(m, ctl.kMin, s.tk, s.tkb, s.tTmp);
+    kCopy<<<blocks(m.nC), TPB>>>(m.nC, s.tTmp, s.tk);
+    kEvalS<<<blocks(m.nB), TPB>>>(m, m.bKType, m.bKRef, s.phiB, s.tk, s.tkb, 2);
+    // correctNut: boundEpsilon, nut = Cmu k^2/epsilon, its boundary conditions
+    kFTNutCells<<<blocks(m.nC), TPB>>>(m.nC, ctl.Cmu, ctl.nutMaxCoeff, s.tk, f.nu, s.teps, s.tnut);
+    kFTBoundEpsB<<<blocks(m.nB), TPB>>>(m, ctl.Cmu, ctl.nutMaxCoeff, s.phiB, s.tkb, f.nub, s.tepsb);
+    kFTNutB<<<blocks(m.nB), TPB>>>(m, ctl, s.tk, s.tkb, s.tepsb, s.tnut, f.nub, s.tnutb);
 }
 
 } // namespace
@@ -177,6 +296,18 @@ int gsFluidInit
         gsf::kFluidProps<<<blocks(m.nB), TPB>>>(m.nB, f->th, f->mub, f->aheb);
         kFluidK<<<blocks(m.nC), TPB>>>(m.nC, s.U, f->K);
         kFluidK<<<blocks(m.nB), TPB>>>(m.nB, s.Ub, f->Kb);
+        if (c->turbulence)
+        {
+            if (!s.ctl.turbulence || s.ctl.sst || s.ctl.realizable)
+            {
+                throw std::string("gsFluidInit: RAS needs gsCreate with kEpsilon");
+            }
+            f->nu = alloc(nC); f->nub = alloc(nB);
+            f->alphat = alloc(nC); f->alphatb = alloc(nB);
+            f->aEff = alloc(nC); f->aEffb = alloc(nB);
+            kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f->mu, f->rhoT, f->nu);
+            kFTNu<<<blocks(m.nB), TPB>>>(m.nB, f->mub, f->rhoTb, f->nub);
+        }
         s.sync();
         return 0;
     }
@@ -209,9 +340,25 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         const int corrected = ctl.laplacianCorrected ? 1 : 0;
         const auto t0 = clock::now();
 
+        const bool ras = f.c.turbulence != 0;
+        if (ras)
+        {
+            gsFluidAlphat(s, f);
+        }
+        const double* aC = ras ? f.aEff : f.ahe;
+        const double* aB = ras ? f.aEffb : f.aheb;
+
         // ------------------------------------------------ momentum predictor
-        kFluidMuEff<<<blocks(m.nC), TPB>>>(m.nC, f.rho, f.mu, f.rhoT, s.u.nuC);
-        kFluidMuEff<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, f.mub, f.rhoTb, s.u.nuB);
+        if (ras)
+        {
+            kFTMuEff<<<blocks(m.nC), TPB>>>(m.nC, f.rho, s.tnut, f.nu, s.u.nuC);
+            kFTMuEff<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, s.tnutb, f.nub, s.u.nuB);
+        }
+        else
+        {
+            kFluidMuEff<<<blocks(m.nC), TPB>>>(m.nC, f.rho, f.mu, f.rhoT, s.u.nuC);
+            kFluidMuEff<<<blocks(m.nB), TPB>>>(m.nB, f.rhob, f.mub, f.rhoTb, s.u.nuB);
+        }
         kGradVec<<<blocks(m.nC), TPB>>>(m, s.U, s.Ub, s.G);
         kGradUBoundary<<<blocks(m.nB), TPB>>>(m, s.U, s.Ub, s.G, s.Gb);
         kUFaces<<<blocks(m.nF), TPB>>>(m, ctl, s.phi, s.G, s.U, s.u);
@@ -232,8 +379,8 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         {
             kGradSca<<<blocks(m.nC), TPB>>>(m, f.h, f.hb, f.gradH);
         }
-        kFluidHFaces<<<blocks(m.nF), TPB>>>(m, corrected, s.phi, f.ahe, f.gradH, f.hLower, f.hUpper, f.hE);
-        kFluidHBFaces<<<blocks(m.nB), TPB>>>(m, f.bTFixed, s.phiB, f.hb, f.hGradB, f.aheb, f.hIc, f.hBc);
+        kFluidHFaces<<<blocks(m.nF), TPB>>>(m, corrected, s.phi, aC, f.gradH, f.hLower, f.hUpper, f.hE);
+        kFluidHBFaces<<<blocks(m.nB), TPB>>>(m, f.bTFixed, s.phiB, f.hb, f.hGradB, aB, f.hIc, f.hBc);
         kFluidHCells<<<blocks(m.nC), TPB>>>
         (
             m, f.c.alphaH, f.c.boundedH, f.c.boundedK, s.phi, s.phiB,
@@ -244,6 +391,11 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         kFluidHEval<<<blocks(m.nB), TPB>>>(m, f.bTFixed, f.h, f.hGradB, f.hb);
         kFluidThermoCells<<<blocks(m.nC), TPB>>>(m.nC, f.th, f.h, f.pA, f.T, f.rhoT, f.mu, f.ahe);
         kFluidThermoB<<<blocks(m.nB), TPB>>>(m.nB, f.th, f.bTFixed, f.pAb, f.Tb, f.hb, f.rhoTb, f.mub, f.aheb);
+        if (ras)
+        {
+            kFTNu<<<blocks(m.nC), TPB>>>(m.nC, f.mu, f.rhoT, f.nu);
+            kFTNu<<<blocks(m.nB), TPB>>>(m.nB, f.mub, f.rhoTb, f.nub);
+        }
         s.sync();
         const auto t2 = clock::now();
 
@@ -324,6 +476,12 @@ int gsFluidIterate(gsSolver sp, gsReport* rep, gsFluidReport* frep)
         GS_CUDA(cudaMemcpyAsync(f.rhob, f.rhoTb, size_t(m.nB)*sizeof(double), cudaMemcpyDeviceToDevice));
         s.sync();
         const auto t3 = clock::now();
+        if (ras)
+        {
+            gsFluidKEpsilon(s, f, rep);
+            s.sync();
+            rep->tTurbulence = sec(t3, clock::now());
+        }
         rep->tMomentum = sec(t0, t1);
         frep->tEnergy = sec(t1, t2);
         rep->tPressure = sec(t2, t3);
@@ -365,6 +523,36 @@ int gsFluidGetFields
         down(T, f.T, nC); down(Tb, f.Tb, nB);
         down(p, f.pA, nC); down(pb, f.pAb, nB);
         down(rho, f.rho, nC); down(rhob, f.rhob, nB);
+        return 0;
+    }
+    catch (const std::string& e)
+    {
+        lastError_ = e;
+        return 1;
+    }
+}
+
+int gsFluidGetTurbulence
+(
+    gsSolver sp, double* alphat, double* alphatB, double* kB, double* epsB, double* nutB
+)
+{
+    try
+    {
+        gsSolverImpl& s = *sp;
+        if (!s.fluid || !s.fluid->nu)
+        {
+            throw std::string("gsFluidGetTurbulence without RAS gsFluidInit");
+        }
+        gsf::State& f = *s.fluid;
+        const size_t nC = s.m.nC, nB = s.m.nB;
+        auto down = [](double* hst, const double* d, const size_t n)
+        {
+            GS_CUDA(cudaMemcpy(hst, d, n*sizeof(double), cudaMemcpyDeviceToHost));
+        };
+        s.sync();
+        down(alphat, f.alphat, nC); down(alphatB, f.alphatb, nB);
+        down(kB, s.tkb, nB); down(epsB, s.tepsb, nB); down(nutB, s.tnutb, nB);
         return 0;
     }
     catch (const std::string& e)

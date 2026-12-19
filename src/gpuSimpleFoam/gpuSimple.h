@@ -495,7 +495,7 @@ GS_API void gsaDestroy(gsaMatrix a);
 GS_API const char* gsaLastError(void);
 
 /* gpuFluidFoam: buoyant flow with heat transfer, OpenFOAM 14's fluid module
-   (foamRun -solver fluid), steady and laminar, with heRhoThermo, pureMixture,
+   (foamRun -solver fluid), steady, laminar or RAS kEpsilon, with heRhoThermo, pureMixture,
    constTransport, hConstThermo, the Boussinesq equation of state and
    sensibleEnthalpy. gsCreate as for gpuSimpleFoam (nu unused, p is p_rgh,
    every non-fixed-value p_rgh face fixedFluxPressure), gsSetFields with the
@@ -515,6 +515,11 @@ typedef struct
     int boundedK;                 /* div(phi,K) bounded */
     double hTolerance, hRelTol;
     int hMaxIter;
+    int turbulence;               /* RAS kEpsilon; gsCreate's gsControls says
+                                     the same, with the model's constants, and
+                                     gsSetTurbulence uploads k, epsilon, nut */
+    double Prt;                   /* unityLewisEddyDiffusivity Prt (1) */
+    double PrtWall;               /* alphatJayatillekeWallFunction Prt (0.85) */
 } gsFluidControls;
 
 typedef struct
@@ -544,6 +549,13 @@ GS_API int gsFluidGetFields
 (
     gsSolver s, double* U, double* Ub, double* prgh, double* prghB, double* phi,
     double* T, double* Tb, double* p, double* pb, double* rho, double* rhob
+);
+
+/* RAS: alphat (nCells, nBoundaryFaces) and the boundary faces of k,
+   epsilon and nut; their cells come from gsGetTurbulence */
+GS_API int gsFluidGetTurbulence
+(
+    gsSolver s, double* alphat, double* alphatB, double* kB, double* epsB, double* nutB
 );
 
 #ifdef __cplusplus
