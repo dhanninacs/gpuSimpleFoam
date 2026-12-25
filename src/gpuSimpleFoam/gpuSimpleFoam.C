@@ -789,16 +789,25 @@ void solveRegion
         }
         if (s == "Gauss upwind") ctl.convection = GS_UPWIND;
         else if (s == "Gauss linear") ctl.convection = GS_LINEAR;
-        else if (s.size() > 19 && s.substr(0, 19) == "Gauss linearUpwind ")
+        else if
+        (
+            (s.size() > 19 && s.substr(0, 19) == "Gauss linearUpwind ")
+         || (s.size() > 20 && s.substr(0, 20) == "Gauss linearUpwindV ")
+        )
         {
+            const bool limitedV = s[18] == 'V';
             // the named gradient must be grad(U)'s scheme
-            const word g(s.substr(19));
+            const word g(s.substr(limitedV ? 20 : 19));
             const dictionary& gd = schemes.subDict("gradSchemes");
             if (g != "grad(U)" && entryText(gd, g) != entryText(gd, "grad(U)"))
             {
-                refuse("linearUpwind with gradient '" + g + "' (it must be grad(U)'s scheme)");
+                refuse
+                (
+                    string(limitedV ? "linearUpwindV" : "linearUpwind")
+                  + " with gradient '" + g + "' (it must be grad(U)'s scheme)"
+                );
             }
-            ctl.convection = GS_LINEAR_UPWIND;
+            ctl.convection = limitedV ? GS_LINEAR_UPWIND_V : GS_LINEAR_UPWIND;
         }
         else refuse("convection scheme '" + s + "' for div(phi,U)");
 
@@ -2271,7 +2280,8 @@ void solveRegion
 
     Info<< "gpuSimpleFoam: " << nC << " cells, nu " << ctl.nu
         << ", convection " << (ctl.bounded ? "bounded " : "")
-        << (ctl.convection == GS_UPWIND ? "upwind" : ctl.convection == GS_LINEAR ? "linear" : "linearUpwind")
+        << (ctl.convection == GS_UPWIND ? "upwind" : ctl.convection == GS_LINEAR ? "linear"
+          : ctl.convection == GS_LINEAR_UPWIND_V ? "linearUpwindV" : "linearUpwind")
         << ", grad(U) " << (ctl.gradULimit > 0 ? "cellLimited " : "") << "Gauss linear"
         << ", Laplacian "
         << (ctl.laplacianCorrected == 2 ? "limited" : ctl.laplacianCorrected ? "corrected" : "uncorrected")

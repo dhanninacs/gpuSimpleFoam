@@ -377,17 +377,40 @@ __global__ void kUFaces
     for (int k = 0; k < 9; k++) Gf[k] = wf*G[9*o+k] + (1.0 - wf)*G[9*n+k];
 
     double e[3] = {0, 0, 0};
-    if (ctl.convection == GS_LINEAR_UPWIND)
+    if (ctl.convection == GS_LINEAR_UPWIND || ctl.convection == GS_LINEAR_UPWIND_V)
     {
         const bool fromOwner = ph > 0;
         const int cu = fromOwner ? o : n;
         const double* d = fromOwner ? m.dO + 3*f : m.dN + 3*f;
+        double cj[3] = {0, 0, 0};
         for (int j = 0; j < 3; j++)
         {
-            double cj = 0;
-            for (int i = 0; i < 3; i++) cj += d[i]*G[9*cu+3*i+j];
-            e[j] -= ph*cj;
+            for (int i = 0; i < 3; i++) cj[j] += d[i]*G[9*cu+3*i+j];
         }
+        if (ctl.convection == GS_LINEAR_UPWIND_V)
+        {
+            // linearUpwindV::correction: limit the whole vector, so that its
+            // part along the linear scheme's correction, maxCorr, does not
+            // exceed that correction, and drop it where the two oppose
+            const double wMax = fromOwner ? 1.0 - wf : wf;
+            const int cd = fromOwner ? n : o;
+            double corr2 = 0, maxCorr = 0;
+            for (int j = 0; j < 3; j++)
+            {
+                corr2 += cj[j]*cj[j];
+                maxCorr += cj[j]*(wMax*(U[3*cd+j] - U[3*cu+j]));
+            }
+            if (corr2 > 0)
+            {
+                // + vSmall: numeric_limits<double>::min()
+                const double lim =
+                    maxCorr < 0 ? 0.0
+                  : corr2 > maxCorr ? maxCorr/(corr2 + 2.2250738585072014e-308)
+                  : 1.0;
+                for (int j = 0; j < 3; j++) cj[j] *= lim;
+            }
+        }
+        for (int j = 0; j < 3; j++) e[j] -= ph*cj[j];
     }
     if (ctl.laplacianCorrected)
     {

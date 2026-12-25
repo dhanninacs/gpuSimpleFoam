@@ -35,7 +35,7 @@ cases.
 | Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases), translational `cyclic` (in the fluid); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not rotational `cyclic`, `wedge`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |
-| `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, or `linearUpwind grad(U)` |
+| `div(phi,U)` | `Gauss` or `bounded Gauss` with `upwind`, `linear`, `linearUpwind grad(U)` or `linearUpwindV grad(U)` |
 | `div(phi,k)`, `div(phi,epsilon)` | `bounded Gauss upwind` or `bounded Gauss limitedLinear <k>`, the same for both; `Gauss upwind` in a `foamMultiRun` fluid |
 | `div((nuEff*dev2(T(grad(U)))))` | Not needed. OpenFOAM 14 interpolates this term linearly and never reads the entry, so a case may leave it out or name it with `nu` or `rho*nuEff`; a scheme other than `Gauss linear` is reported as ignored |
 | Laplacians | `Gauss linear corrected`, `uncorrected` or `limited [corrected] <coefficient>`; the same for U and p (and k and epsilon) |
@@ -1834,6 +1834,23 @@ they stop at differ by 5e-3 (U) to 4e-2 (nut) of their range.
 With `consistent no` the fields are byte-identical to the build before SIMPLEC: this tutorial
 with p 0.3 and U 0.7 to convergence (867 iterations), and as shipped otherwise for 15
 iterations.
+
+### `linearUpwindV`
+
+`linearUpwindV` is `linearUpwind` with one limiter for the whole vector (`linearUpwindV::correction`):
+the explicit correction `(Cf - C_upwind) & grad(U)` is scaled so that its part along the linear scheme's
+correction does not exceed that correction, and dropped where the two oppose. It is read by
+gpuSimpleFoam and gpuPimpleFoam; the named gradient must be `grad(U)`'s scheme, as for `linearUpwind`.
+
+`div(phi,U) bounded Gauss linearUpwindV`, restarted from a `foamRun` start with every tolerance
+1e-13 and `relTol 0` in both. Largest difference over the range of the field:
+
+| Run | Iterations | U | p | phi | k | epsilon | nut |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `pitzDailySteady` (12,225 cells, kEpsilon, SIMPLEC), from iteration 200 | 20 | 9.1e-13 | 2.7e-12 | 3.9e-13 | 1.8e-11 | 2.4e-12 | 1.3e-10 |
+| `windAroundBuildings` (185,237 cells, kEpsilon, `cellLimited` gradients), from iteration 60 | 5 | 3.3e-12 | 7.3e-13 | 2.0e-12 | 6.3e-11 | 2.3e-11 | 5.4e-9 |
+| control: `foamRun` with `linearUpwind`, against `foamRun` with `linearUpwindV`, `pitzDailySteady` | 20 | 2.7e-2 | 1.0e-2 | 1.0e-2 | 7.1e-2 | 9.7e-2 | 3.7e-2 |
+| the same control, `windAroundBuildings` | 5 | 2.1e-1 | 8.3e-2 | 5.5e-2 | 1.7e-1 | 2.1e-1 | 3.6e-1 |
 
 ### Cold starts: `limitedLinear` on a uniform field
 
