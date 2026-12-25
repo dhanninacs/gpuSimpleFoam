@@ -737,7 +737,42 @@ __global__ void kBoundEps(const int n, const gsControls ctl, const double* k, do
         : fmax(eps[i], ctl.boundCmu*k[i]*k[i]/(ctl.nutMaxCoeff*ctl.nu));
 }
 
-//- realizableKE: rCmu (Shih's variable Cmu), C1 = max(eta/(5 + eta), 0.43)
+//- realizableKE::rCmu (Shih's variable Cmu) from a velocity gradient
+//  (g[3*i+j] = dU_j/dx_i), k and epsilon
+__device__ inline double rCmuOf
+(
+    const gsControls& ctl, const double* g, const double k, const double eps
+)
+{
+    double S[9];
+    double tr = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++) S[3*i+j] = 0.5*(g[3*i+j] + g[3*j+i]);
+        tr += S[3*i+i];
+    }
+    for (int i = 0; i < 3; i++) S[3*i+i] -= tr/3.0;
+    double S2 = 0, SS = 0, skew2 = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            double q = 0;
+            for (int l = 0; l < 3; l++) q += S[3*i+l]*S[3*l+j];
+            SS += q*S[3*i+j];
+            S2 += 2.0*S[3*i+j]*S[3*i+j];
+            const double sk = 0.5*(g[3*i+j] - g[3*j+i]);
+            skew2 += sk*sk;
+        }
+    }
+    const double W =
+        2.0*sqrt(2.0)*SS/(sqrt(S2)*S2 + 2.220446049250313e-16);
+    const double phis = acos(fmin(fmax(sqrt(6.0)*W, -1.0), 1.0))/3.0;
+    const double As = sqrt(6.0)*cos(phis);
+    return 1.0/(ctl.A0 + As*sqrt(S2/2.0 + skew2)*k/eps);
+}
+
+//- realizableKE: rCmu, C1 = max(eta/(5 + eta), 0.43)
 //  and magS, from grad(U) and the current k and epsilon
 __global__ void kRealizable
 (
@@ -749,53 +784,22 @@ __global__ void kRealizable
     if (c >= m.nC) return;
     const double* g = G + 9*c;
 
-    // dev(symm(grad(U))); G[3*i+j] = dU_j/dx_i
-    double S[9];
-    double tr = 0;
-    for (int i = 0; i < 3; i++)
-    {
-        for (int j = 0; j < 3; j++)
-        {
-            S[3*i+j] = 0.5*(g[3*i+j] + g[3*j+i]);
-            tr += i == j ? S[3*i+j] : 0.0;
-        }
-    }
-    for (int i = 0; i < 3; i++) S[3*i+i] -= tr/3.0;
-
+    // S2 = 2 magSqr(dev(symm(grad(U))))
+    const double tr = g[0] + g[4] + g[8];
     double S2 = 0;
-    for (int q = 0; q < 9; q++) S2 += S[q]*S[q];
-    S2 *= 2.0;
-    const double ms = sqrt(fmax(S2, 0.0));
-
-    // (S&S) && S
-    double SS = 0;
     for (int i = 0; i < 3; i++)
     {
         for (int j = 0; j < 3; j++)
         {
-            double p = 0;
-            for (int l = 0; l < 3; l++) p += S[3*i+l]*S[3*l+j];
-            SS += p*S[3*i+j];
+            const double s =
+                0.5*(g[3*i+j] + g[3*j+i]) - (i == j ? tr/3.0 : 0.0);
+            S2 += 2.0*s*s;
         }
     }
-    const double W = 2.0*sqrt(2.0)*SS/(ms*S2 + 2.220446049250313e-16);
-    double arg = sqrt(6.0)*W;
-    arg = fmin(fmax(arg, -1.0), 1.0);
-    const double phis = acos(arg)/3.0;
-    const double As = sqrt(6.0)*cos(phis);
+    const double ms = sqrt(S2);
 
-    double skew2 = 0;
-    for (int i = 0; i < 3; i++)
-    {
-        for (int j = 0; j < 3; j++)
-        {
-            const double sk = 0.5*(g[3*i+j] - g[3*j+i]);
-            skew2 += sk*sk;
-        }
-    }
-    const double Us = sqrt(S2/2.0 + skew2);
     // realizableKE::rCmu and eta take epsilon as it is (bounded before)
-    cmu[c] = 1.0/(ctl.A0 + As*Us*k[c]/eps[c]);
+    cmu[c] = rCmuOf(ctl, g, k[c], eps[c]);
 
     const double eta = ms*k[c]/eps[c];
     c1[c] = fmax(eta/(5.0 + eta), 0.43);
@@ -901,7 +905,7 @@ __global__ void kNutB
 (
     const DMesh m, const gsControls ctl, const double* U, const double* Ub,
     const double* k, const double* kb, const double* epsb, const double* nut,
-    const double* cmuCell, double* nutb, double* nuB,
+    double* nutb, double* nuB,
     const double* gradU, const double* f23b
 )
 {
@@ -1033,7 +1037,23 @@ __global__ void kNutB
         }
         else
         {
-            const double cmu = ctl.realizable ? cmuCell[c] : ctl.Cmu;
+            double cmu = ctl.Cmu;
+            if (ctl.realizable)
+            {
+                // a calculated nut takes rCmu on the patch: from Gauss
+                // grad(U)'s boundary value, not the cell's
+                const double* g = gradU + 9*c;
+                const double A = m.bMagSf[b];
+                const double n[3] = {m.bSf[3*b]/A, m.bSf[3*b+1]/A, m.bSf[3*b+2]/A};
+                double gb[9];
+                for (int j = 0; j < 3; j++)
+                {
+                    const double sn = (Ub[3*b+j] - U[3*c+j])*m.bDelta[b];
+                    const double ng = n[0]*g[j] + n[1]*g[3+j] + n[2]*g[6+j];
+                    for (int i = 0; i < 3; i++) gb[3*i+j] = g[3*i+j] + n[i]*(sn - ng);
+                }
+                cmu = rCmuOf(ctl, gb, kb[b], epsb[b]);
+            }
             v = cmu*kb[b]*kb[b]/epsb[b];
         }
     }

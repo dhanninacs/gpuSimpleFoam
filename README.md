@@ -626,7 +626,7 @@ after ten of them at Co 4 to 5, the initial residuals to 11 digits) in 44 to 81 
 the epsilon matrix (final residual 2.4 after 1000 sweeps) and it stops with a floating-point
 exception two steps later, while the GPU run goes on to the end time. U still has Jacobi only: a
 non-finite residual there stops the run with a message.
-`realizableKE` is accepted with the same code path but was not run transient.
+`realizableKE` runs the same code path; its transient check is [below](#realizablekes-calculated-nut).
 
 A time-varying p value is applied where OpenFOAM applies it: after the momentum predictor (when the
 pressure equation is built), so the predictor's grad(p) sees the previous step's boundary value, as
@@ -1851,6 +1851,28 @@ gpuSimpleFoam and gpuPimpleFoam; the named gradient must be `grad(U)`'s scheme, 
 | `windAroundBuildings` (185,237 cells, kEpsilon, `cellLimited` gradients), from iteration 60 | 5 | 3.3e-12 | 7.3e-13 | 2.0e-12 | 6.3e-11 | 2.3e-11 | 5.4e-9 |
 | control: `foamRun` with `linearUpwind`, against `foamRun` with `linearUpwindV`, `pitzDailySteady` | 20 | 2.7e-2 | 1.0e-2 | 1.0e-2 | 7.1e-2 | 9.7e-2 | 3.7e-2 |
 | the same control, `windAroundBuildings` | 5 | 2.1e-1 | 8.3e-2 | 5.5e-2 | 1.7e-1 | 2.1e-1 | 3.6e-1 |
+
+### `realizableKE`'s calculated `nut`
+
+On an inlet or outlet with a `calculated` nut, OpenFOAM evaluates `rCmu k^2/epsilon` on the patch:
+`rCmu` from Gauss grad(U)'s boundary value (the cell gradient with its normal part replaced by
+snGrad) and the patch's k and epsilon. The GPU took the cell's `rCmu` there, which moved the
+fields from the second iteration on. Every tolerance 1e-13 and `relTol 0`, k and epsilon `upwind`,
+largest difference from `foamRun` over the range of the field:
+
+| Run | Steps | U | p | k | epsilon | nut |
+| --- | --- | --- | --- | --- | --- | --- |
+| `pitzDailySteady` with `realizableKE`, from iteration 100 | 20 | 2.8e-12 | 4.5e-12 | 4.7e-12 | 2.8e-12 | 7.4e-12 |
+| the same, before | 20 | 1.0e-2 | 1.4e-2 | 1.4e-3 | 4.3e-3 | 7.4e-3 |
+| the same with `cellLimited` grad(U) | 20 | 2.8e-12 | 4.1e-12 | 4.6e-12 | 3.0e-12 | 6.4e-12 |
+| `pitzDaily` with `realizableKE` (gpuPimpleFoam, Euler, `maxCo 2`), to 0.002 s | 38 | 9.0e-12 | 2.9e-12 | 1.8e-11 | 1.9e-11 | 5.9e-11 |
+| the same, before | 38 | 5.7e-3 | 4.9e-3 | 1.6e-3 | 8.6e-4 | 2.9e-2 |
+
+The coupled mode, conjugate cases included, shares the code. Two were run with `realizableKE`:
+`conjugateSlab` at 5 m/s and `multiRegion/CHT/heatedDuct` with water at 0.5 m/s. OpenFOAM, given
+the GPU's converged U, k and epsilon, computes the same `nut` on every patch to round-off (before,
+up to 9% different on the slab's inlet). The change moves the temperatures by 2e-4 of their range
+on the slab and 3e-5 in the duct, whose heater's 525 W still balances.
 
 ### Cold starts: `limitedLinear` on a uniform field
 
