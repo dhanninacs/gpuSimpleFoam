@@ -487,7 +487,7 @@ __global__ void kSCells
         {
             const double cc = ((2.0/3.0)*ctl.C1 - ctl.C3)*divU;
             D0 += V*(fmax(cc, 0.0) + ctl.C2*ec/kc);
-            S += V*(ctl.C1*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
+            S += V*((ctl.rng ? rC1[c] : ctl.C1)*Gk[c]*ec/kc - fmin(cc, 0.0)*ec);
         }
     }
     else
@@ -804,6 +804,31 @@ __global__ void kRealizable
     const double eta = ms*k[c]/eps[c];
     c1[c] = fmax(eta/(5.0 + eta), 0.43);
     magS[c] = ms;
+}
+
+//- RNGkEpsilon: C1 - R, with R from grad(U) and the current k and epsilon
+__global__ void kRNG
+(
+    const DMesh m, const gsControls ctl, const double* G, const double* k,
+    const double* eps, double* c1
+)
+{
+    const int c = blockIdx.x*blockDim.x + threadIdx.x;
+    if (c >= m.nC) return;
+    const double* g = G + 9*c;
+    const double tr = g[0] + g[4] + g[8];
+    double S2 = 0;
+    for (int i = 0; i < 3; i++)
+    {
+        for (int j = 0; j < 3; j++)
+        {
+            const double s =
+                0.5*(g[3*i+j] + g[3*j+i]) - (i == j ? tr/3.0 : 0.0);
+            S2 += 2.0*s*s;
+        }
+    }
+    const double eta = sqrt(S2)*k[c]/eps[c];
+    c1[c] = ctl.C1 - eta*(1.0 - eta/ctl.eta0)/(1.0 + ctl.rngBeta*eta*eta*eta);
 }
 
 //- boundEpsilon on the boundary: the assignment reaches the assignable

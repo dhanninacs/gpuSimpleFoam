@@ -550,6 +550,10 @@ struct gsSolverImpl
         {
             kRealizable<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tCmu, tC1, tMagS);
         }
+        if (ctl.rng)
+        {
+            kRNG<<<blocks(m.nC), TPB>>>(m, ctl, G, tk, teps, tC1);
+        }
 
         // epsilon wall functions: G and epsilon in the wall cells
         kWallFn<<<blocks(m.nC), TPB>>>(m, ctl, U, Ub, tk, tnutb, tGk, teps);

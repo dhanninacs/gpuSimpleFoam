@@ -29,7 +29,7 @@ Application
 
 Description
     Steady `foamRun -solver incompressibleFluid` (SIMPLE, laminar or RAS
-    kEpsilon, realizableKE or kOmegaSST) with the whole outer iteration on
+    kEpsilon, RNGkEpsilon, realizableKE or kOmegaSST) with the whole outer iteration on
     one NVIDIA GPU: momentum assembly, relaxation and solve, H/A, the
     Rhie-Chow flux, the pressure equation (NVIDIA AmgX), the flux and
     velocity corrections, the k and epsilon (or omega) equations with their
@@ -769,9 +769,9 @@ void solveRegion
         if (ctl.turbulence && mt0.found("RAS"))
         {
             const word model(mt0.subDict("RAS").lookup("model"));
-            if (model != "kEpsilon" && model != "realizableKE" && model != "kOmegaSST")
+            if (model != "kEpsilon" && model != "RNGkEpsilon" && model != "realizableKE" && model != "kOmegaSST")
             {
-                refuse("the RAS model " + model + " (kEpsilon, realizableKE or kOmegaSST)");
+                refuse("the RAS model " + model + " (kEpsilon, RNGkEpsilon, realizableKE or kOmegaSST)");
             }
             ctl.sst = model == "kOmegaSST" ? 1 : 0;
         }
@@ -974,9 +974,9 @@ void solveRegion
         {
             const dictionary& ras = mt.subDict("RAS");
             const word model(ras.lookup("model"));
-            if (model != "kEpsilon" && model != "realizableKE" && model != "kOmegaSST")
+            if (model != "kEpsilon" && model != "RNGkEpsilon" && model != "realizableKE" && model != "kOmegaSST")
             {
-                refuse("the RAS model " + model + " (kEpsilon, realizableKE or kOmegaSST)");
+                refuse("the RAS model " + model + " (kEpsilon, RNGkEpsilon, realizableKE or kOmegaSST)");
             }
             if (!ras.lookupOrDefault<Switch>("turbulence", true))
             {
@@ -1014,6 +1014,20 @@ void solveRegion
                 ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 1.0);
                 ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 1.3);
             }
+            else if (model == "RNGkEpsilon")
+            {
+                const dictionary& kc = ras.optionalSubDict("RNGkEpsilonCoeffs");
+                ctl.realizable = 0;
+                ctl.rng = 1;
+                ctl.Cmu = kc.lookupOrDefault<scalar>("Cmu", 0.0845);
+                ctl.C1 = kc.lookupOrDefault<scalar>("C1", 1.42);
+                ctl.C2 = kc.lookupOrDefault<scalar>("C2", 1.68);
+                ctl.C3 = kc.lookupOrDefault<scalar>("C3", 0);
+                ctl.sigmak = kc.lookupOrDefault<scalar>("sigmak", 0.71942);
+                ctl.sigmaEps = kc.lookupOrDefault<scalar>("sigmaEps", 0.71942);
+                ctl.eta0 = kc.lookupOrDefault<scalar>("eta0", 4.38);
+                ctl.rngBeta = kc.lookupOrDefault<scalar>("beta", 0.012);
+            }
             else
             {
                 const dictionary& kc = ras.optionalSubDict("realizableKECoeffs");
@@ -1032,7 +1046,7 @@ void solveRegion
         }
         else if (type != "laminar")
         {
-            refuse("simulationType " + type + " (laminar or RAS kEpsilon, realizableKE, kOmegaSST)");
+            refuse("simulationType " + type + " (laminar or RAS kEpsilon, RNGkEpsilon, realizableKE, kOmegaSST)");
         }
         if (mt.found("laminar"))
         {
@@ -2290,6 +2304,7 @@ void solveRegion
         << ", pRefCell " << ctl.pRefCell
         << (ctl.turbulence
               ? (ctl.realizable ? ", RAS realizableKE with wall functions"
+               : ctl.rng ? ", RAS RNGkEpsilon with wall functions"
                                 : ", RAS kEpsilon with wall functions")
               : ", laminar")
         << nl << endl;

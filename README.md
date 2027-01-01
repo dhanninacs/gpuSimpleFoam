@@ -35,7 +35,7 @@ cases.
 | Run | serial, one GPU, double precision. No `-parallel` |
 | SIMPLEC | `SIMPLE { consistent yes; }`, as `foamRun` ([below](#simplec-consistent-yes)), with `snGrad(p)` `corrected`, `uncorrected` or `limited [corrected] <coefficient>`. Steady segregated runs only: gpuPimpleFoam refuses `PIMPLE consistent yes`, and coupled mode does not read it |
 | Viscosity | `viscosityModel constant`; in a `foamMultiRun` fluid, `transport const` with `equationOfState rhoConst` |
-| Turbulence | `laminar` (`Stokes`); RAS `kEpsilon`, `realizableKE` or `kOmegaSST` (coefficients from `kEpsilonCoeffs` / `realizableKECoeffs` / `kOmegaSSTCoeffs`, `F3` included; `kMin`, `nutMaxCoeff`) |
+| Turbulence | `laminar` (`Stokes`); RAS `kEpsilon`, `RNGkEpsilon`, `realizableKE` or `kOmegaSST` (coefficients from `kEpsilonCoeffs` / `RNGkEpsilonCoeffs` / `realizableKECoeffs` / `kOmegaSSTCoeffs`, `F3` included; `kMin`, `nutMaxCoeff`) |
 | Patch types | `patch`, `wall`, `symmetry`, `symmetryPlane`, `empty` (2-D cases), translational `cyclic` (in the fluid); `mappedWall` for the fluid side of a conjugate interface (coupled mode). Not rotational `cyclic`, `wedge`, `cyclicAMI` or `processor` |
 | `grad(p)` | `Gauss linear` |
 | `grad(U)`, `grad(k)`, `grad(epsilon)` | `Gauss linear`, `cellLimited Gauss linear <k>` (0 < k <= 1) |

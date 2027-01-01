@@ -21,8 +21,8 @@
   flux(HbyA), the pressure equation with OpenFOAM's reference cell, the
   explicit pressure relaxation, fixedValue / noSlip / zeroGradient / slip /
   inletOutlet / symmetry conditions, one or more DarcyForchheimer
-  porosityForce models, a limitMag fvConstraint on U, and RAS kEpsilon or
-  realizableKE with bounded Gauss limitedLinear or upwind transport, the
+  porosityForce models, a limitMag fvConstraint on U, and RAS kEpsilon,
+  RNGkEpsilon or realizableKE with bounded Gauss limitedLinear or upwind transport, the
   standard wall functions (kqR, epsilon, nutk), nutUSpaldingWallFunction,
   the atmospheric-boundary-layer nut wall function, and OpenFOAM's bounding.
   Corrected, uncorrected and limited Laplacians are supported.
@@ -190,6 +190,8 @@ typedef struct
     int realizable;               /* 0: kEpsilon, 1: realizableKE */
     double Cmu, C1, C2, C3, sigmak, sigmaEps;
     double A0;                    /* realizableKE */
+    int rng;                      /* 1: RNGkEpsilon (realizable and sst 0) */
+    double eta0, rngBeta;         /* RNGkEpsilon */
     double boundCmu;              /* boundEpsilon's Cmu (0.09 for realizableKE) */
     double kMin, nutMaxCoeff;
     double wfCmu, wfKappa, wfE, wfYPlusLam;   /* nutkWallFunction */
